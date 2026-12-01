@@ -101,6 +101,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         entry: ConfigEntry,
         client: GoveeH60A6Client,
         poll_interval: int = DEFAULT_POLL_INTERVAL,
+        scenes: dict[str, GoveeScene] | None = None,
     ) -> None:
         self.entry = entry
         self.client = client
@@ -114,7 +115,17 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         self._effect_task: asyncio.Task[None] | None = None
         self._transition_task: asyncio.Task[None] | None = None
         self._segments_initialized: bool = False
-        self.scenes: dict[str, GoveeScene] = load_h60a6_scenes()
+        self.scenes: dict[str, GoveeScene] = (
+            dict(scenes) if scenes is not None else load_h60a6_scenes()
+        )
+        self._available_effects: list[str] = [
+            EFFECT_SOLID,
+            *(name for name, scene in self.scenes.items() if scene.scene_param),
+            *LOCAL_EFFECTS,
+        ]
+        self._scene_name_by_code: dict[int, str] = {}
+        for name, scene in self.scenes.items():
+            self._scene_name_by_code.setdefault(scene.scene_code, name)
 
         super().__init__(
             hass,
@@ -126,14 +137,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
     @property
     def available_effects(self) -> list[str]:
         """Return verified hardware scenes + local effects for HA's Effect dropdown."""
-        native_scenes = [
-            name for name, scene in self.scenes.items() if scene.scene_param
-        ]
-        return [
-            EFFECT_SOLID,
-            *native_scenes,
-            *LOCAL_EFFECTS,
-        ]
+        return self._available_effects
 
     async def _async_update_data(self) -> GoveeState:
         """Poll `devStatus` over Wi-Fi LAN (or maintain optimistic BLE state)."""
@@ -301,14 +305,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
                     self.state.effect = None
                 elif ble_status.scene_code is not None:
                     await self._cancel_effect_task()
-                    matched_name = next(
-                        (
-                            name
-                            for name, scene in self.scenes.items()
-                            if scene.scene_code == ble_status.scene_code
-                        ),
-                        None,
-                    )
+                    matched_name = self._scene_name_by_code.get(ble_status.scene_code)
                     self.state.effect = matched_name or f"Scene #{ble_status.scene_code}"
                 elif self._effect_task is None:
                     self.state.effect = None

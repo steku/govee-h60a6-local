@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 import json
 import logging
-from pathlib import Path
+import os
 from typing import Any
 
 from .const import NATIVE_SCENES
 
 _LOGGER = logging.getLogger(__name__)
 
-SCENES_FILE = Path(__file__).parent / "scenes_h60a6.json"
+SCENES_FILE = os.path.join(os.path.dirname(__file__), "scenes_h60a6.json")
+_CACHED_SCENES: dict[str, GoveeScene] | None = None
 
 
 @dataclass(slots=True)
@@ -187,23 +189,19 @@ def _build_scene_map(entries: list[dict[str, Any]]) -> dict[str, GoveeScene]:
     return scenes
 
 
-def load_h60a6_scenes(path: Path | None = None) -> dict[str, GoveeScene]:
-    """Load bundled H60A6 scenes from JSON, falling back to built-in `NATIVE_SCENES`."""
-    target = path or SCENES_FILE
-    if target.exists():
-        try:
-            raw = json.loads(target.read_text(encoding="utf-8"))
-            entries: list[dict[str, Any]] = []
-            if isinstance(raw, dict) and isinstance(raw.get("scenes"), list):
-                entries = raw["scenes"]
-            elif isinstance(raw, dict) and isinstance(raw.get("data"), dict):
-                entries = parse_govee_library_json(raw)
-            loaded = _build_scene_map(entries)
-            if loaded:
-                return loaded
-        except Exception as err:
-            _LOGGER.warning("Failed to load Govee scenes from %s: %s", target, err)
+def _parse_scenes_text(text: str) -> dict[str, GoveeScene]:
+    """Decode raw scenes JSON text into a unique Home Assistant scene map."""
+    raw = json.loads(text)
+    entries: list[dict[str, Any]] = []
+    if isinstance(raw, dict) and isinstance(raw.get("scenes"), list):
+        entries = raw["scenes"]
+    elif isinstance(raw, dict) and isinstance(raw.get("data"), dict):
+        entries = parse_govee_library_json(raw)
+    return _build_scene_map(entries)
 
+
+def _fallback_scenes() -> dict[str, GoveeScene]:
+    """Return built-in fallback scene descriptors when JSON cannot be loaded."""
     return {
         key: GoveeScene(
             name=key.removeprefix("Scene: "),
@@ -213,3 +211,55 @@ def load_h60a6_scenes(path: Path | None = None) -> dict[str, GoveeScene]:
         )
         for key, code in NATIVE_SCENES.items()
     }
+
+
+def load_h60a6_scenes(path: str | os.PathLike[str] | None = None) -> dict[str, GoveeScene]:
+    """Load bundled H60A6 scenes synchronously (CLI helper), falling back to `NATIVE_SCENES`."""
+    global _CACHED_SCENES
+    if path is None and _CACHED_SCENES is not None:
+        return dict(_CACHED_SCENES)
+
+    target = os.fspath(path) if path is not None else SCENES_FILE
+    try:
+        with open(target, mode="r", encoding="utf-8") as fp:
+            loaded = _parse_scenes_text(fp.read())
+        if loaded:
+            if path is None:
+                _CACHED_SCENES = dict(loaded)
+            return loaded
+    except FileNotFoundError:
+        pass
+    except Exception as err:
+        _LOGGER.warning("Failed to load Govee scenes from %s: %s", target, err)
+
+    return _fallback_scenes()
+
+
+async def async_load_h60a6_scenes(
+    path: str | os.PathLike[str] | None = None,
+) -> dict[str, GoveeScene]:
+    """Load bundled H60A6 scenes asynchronously via `aiofiles` without blocking the event loop."""
+    global _CACHED_SCENES
+    if path is None and _CACHED_SCENES is not None:
+        return dict(_CACHED_SCENES)
+
+    target = os.fspath(path) if path is not None else SCENES_FILE
+    try:
+        import aiofiles  # type: ignore[import-not-found]
+    except ImportError:
+        return await asyncio.to_thread(load_h60a6_scenes, target)
+
+    try:
+        async with aiofiles.open(target, mode="r", encoding="utf-8") as fp:
+            content = await fp.read()
+        loaded = _parse_scenes_text(content)
+        if loaded:
+            if path is None:
+                _CACHED_SCENES = dict(loaded)
+            return loaded
+    except FileNotFoundError:
+        pass
+    except Exception as err:
+        _LOGGER.warning("Failed to async load Govee scenes from %s: %s", target, err)
+
+    return _fallback_scenes()

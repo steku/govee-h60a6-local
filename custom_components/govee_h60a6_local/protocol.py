@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field
+from functools import lru_cache
 import json
 import math
 import os
@@ -609,7 +610,8 @@ def _gf_mul(a: int, b: int) -> int:
     return res
 
 
-def _aes128_expand_key(key: bytes) -> list[list[int]]:
+@lru_cache(maxsize=32)
+def _aes128_expand_key(key: bytes) -> tuple[tuple[int, ...], ...]:
     rk = list(key)
     for i in range(10):
         t0, t1, t2, t3 = rk[-4], rk[-3], rk[-2], rk[-1]
@@ -631,7 +633,7 @@ def _aes128_expand_key(key: bytes) -> list[list[int]]:
                     rk[base + 3] ^ rk[-1],
                 ]
             )
-    return [rk[i : i + 16] for i in range(0, 176, 16)]
+    return tuple(tuple(rk[i : i + 16]) for i in range(0, 176, 16))
 
 
 def _aes128_encrypt_block(block: bytes, key: bytes) -> bytes:

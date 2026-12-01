@@ -33,6 +33,7 @@ from .const import (
     TRANSPORT_WIFI_PREFERRED,
 )
 from .coordinator import GoveeH60A6Coordinator
+from .scenes import async_load_h60a6_scenes
 from .transport import GoveeBleTransport, GoveeH60A6Client, GoveeLanHub
 
 _LOGGER = logging.getLogger(__name__)
@@ -157,23 +158,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         command_delay_ms=command_delay_ms,
     )
 
+    scenes = await async_load_h60a6_scenes()
     coordinator = GoveeH60A6Coordinator(
         hass=hass,
         entry=entry,
         client=client,
         poll_interval=poll_interval,
+        scenes=scenes,
     )
 
-    try:
-        await coordinator.async_config_entry_first_refresh()
-    except Exception as err:
-        # Don't block setup if device is briefly offline; entities will recover on next poll
-        _LOGGER.warning(
-            "Initial status poll for Govee H60A6 (%s) failed: %s; continuing setup",
-            host or ble_address,
-            err,
-        )
-        coordinator.async_set_updated_data(coordinator.state)
+    coordinator.state.available = bool(host or ble_address)
+    coordinator.async_set_updated_data(coordinator.state)
 
     store[COORDINATORS_KEY][entry.entry_id] = coordinator
 
@@ -181,6 +176,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
 
     _async_register_services(hass)
+
+    async def _initial_refresh() -> None:
+        try:
+            await coordinator.async_request_refresh()
+        except Exception as err:
+            _LOGGER.debug(
+                "Initial status poll for Govee H60A6 (%s) deferred: %s",
+                host or ble_address,
+                err,
+            )
+
+    if hasattr(entry, "async_create_background_task"):
+        entry.async_create_background_task(
+            hass, _initial_refresh(), f"{DOMAIN}_{entry.entry_id}_initial_refresh"
+        )
+    else:
+        hass.async_create_task(_initial_refresh())
     return True
 
 

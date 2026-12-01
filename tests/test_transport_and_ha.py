@@ -1052,6 +1052,86 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
 
         await coord.async_shutdown_tasks()
 
+    async def test_async_load_h60a6_scenes_uses_aiofiles(self) -> None:
+        """async_load_h60a6_scenes uses aiofiles when present, caches results, and feeds coordinator."""
+        from unittest import mock
+        from homeassistant.config_entries import ConfigEntry
+        from homeassistant.core import HomeAssistant
+
+        from custom_components.govee_h60a6_local import scenes as scenes_mod
+        from custom_components.govee_h60a6_local.const import (
+            CONF_HOST,
+            CONF_TRANSPORT_MODE,
+            TRANSPORT_WIFI_ONLY,
+        )
+        from custom_components.govee_h60a6_local.coordinator import GoveeH60A6Coordinator
+        from custom_components.govee_h60a6_local.transport import GoveeH60A6Client
+
+        opened_paths: list[str] = []
+
+        class _FakeAsyncFile:
+            def __init__(self, path: str, mode: str = "r", encoding: str = "utf-8") -> None:
+                self._path = path
+                self._mode = mode
+                self._encoding = encoding
+
+            async def __aenter__(self) -> "_FakeAsyncFile":
+                opened_paths.append(self._path)
+                return self
+
+            async def __aexit__(self, *_args: Any) -> None:
+                return None
+
+            async def read(self) -> str:
+                with open(self._path, self._mode, encoding=self._encoding) as fp:
+                    return fp.read()
+
+        fake_aiofiles = types.ModuleType("aiofiles")
+        fake_aiofiles.open = lambda path, mode="r", encoding="utf-8": _FakeAsyncFile(  # type: ignore[attr-defined]
+            path, mode, encoding
+        )
+
+        # Reset module cache so aiofiles path is exercised cleanly
+        scenes_mod._CACHED_SCENES = None
+        with mock.patch.dict(sys.modules, {"aiofiles": fake_aiofiles}):
+            loaded = await scenes_mod.async_load_h60a6_scenes()
+            self.assertEqual(len(loaded), 86)
+            self.assertIn("Scene: Sunrise", loaded)
+            self.assertEqual(len(opened_paths), 1)
+            self.assertEqual(opened_paths[0], scenes_mod.SCENES_FILE)
+
+            # Second call uses in-memory cache without reopening file
+            loaded_cached = await scenes_mod.async_load_h60a6_scenes()
+            self.assertEqual(len(loaded_cached), 86)
+            self.assertEqual(len(opened_paths), 1)
+
+            # Missing file falls back cleanly to built-in NATIVE_SCENES without raising
+            missing = await scenes_mod.async_load_h60a6_scenes(
+                "/tmp/nonexistent_h60a6_scenes_file.json"
+            )
+            self.assertIn("Scene: Aurora", missing)
+
+        # Preloaded scenes passed to coordinator avoid calling sync load_h60a6_scenes
+        hass = HomeAssistant()
+        entry = ConfigEntry(
+            entry_id="test_preloaded_scenes",
+            data={CONF_HOST: "127.0.0.1", CONF_TRANSPORT_MODE: TRANSPORT_WIFI_ONLY},
+            unique_id="h60a6_preloaded_scenes",
+        )
+        client = GoveeH60A6Client(
+            host="127.0.0.1",
+            hub=self.hub,
+            transport_mode=TRANSPORT_WIFI_ONLY,
+            command_delay_ms=0,
+        )
+        with mock.patch(
+            "custom_components.govee_h60a6_local.coordinator.load_h60a6_scenes",
+            side_effect=AssertionError("sync load should not be called"),
+        ):
+            coord = GoveeH60A6Coordinator(hass, entry, client, scenes=loaded)
+        self.assertEqual(len(coord.scenes), 86)
+        await coord.async_shutdown_tasks()
+
 
 if __name__ == "__main__":
     unittest.main()

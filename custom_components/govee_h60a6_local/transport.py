@@ -518,6 +518,8 @@ class GoveeBleTransport:
                         next_pkt = packets[idx + 1]
                         if packet[0] in (0xA3, 0xA4) and next_pkt[0] == 0x33:
                             await asyncio.sleep(0.22)
+                        elif packet[0] in (0xA3, 0xA4):
+                            await asyncio.sleep(0.015)
                         else:
                             await asyncio.sleep(0.03)
                 self._schedule_idle_disconnect()
