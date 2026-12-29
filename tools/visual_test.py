@@ -9,9 +9,9 @@ Run against a live H60A6 to visually confirm:
   5. Razer/DreamView multi-segment streaming
 
 Examples:
-  python3 tools/visual_test.py --host 192.168.6.224
-  python3 tools/visual_test.py --host 192.168.6.224 --only ring
-  python3 tools/visual_test.py --host 192.168.6.224 --only segments
+  python3 tools/visual_test.py --host <LIGHT_IP>
+  python3 tools/visual_test.py --host <LIGHT_IP> --only ring
+  python3 tools/visual_test.py --host <LIGHT_IP> --only segments
   python3 tools/visual_test.py --ble AA:BB:CC:DD:EE:FF --mode ble_only --only ring
 """
 
@@ -541,7 +541,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Interactive visual test script for Govee H60A6 Ceiling Light Pro"
     )
-    p.add_argument("--host", default=None, help="H60A6 IP address (e.g. 192.168.6.224)")
+    p.add_argument("--host", default=None, help="H60A6 IP address (e.g. 192.0.2.10)")
     p.add_argument("--ble", default=None, help="Optional BLE MAC address")
     p.add_argument(
         "--mode",

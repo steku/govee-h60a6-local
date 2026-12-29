@@ -116,7 +116,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         self._transition_task: asyncio.Task[None] | None = None
         self._segments_initialized: bool = False
         self.scenes: dict[str, GoveeScene] = (
-            dict(scenes) if scenes is not None else load_h60a6_scenes()
+            scenes if scenes is not None else load_h60a6_scenes()
         )
         self._available_effects: list[str] = [
             EFFECT_SOLID,
@@ -423,7 +423,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
 
         if rgb is not None:
             r, g, b = clamp(rgb[0], 0, 255), clamp(rgb[1], 0, 255), clamp(rgb[2], 0, 255)
-            await self.client.async_set_rgb(r, g, b)
+            await self.client.async_set_rgb(r, g, b, redundant=True)
             self.state.rgb = (r, g, b)
             self.state.color_temp_kelvin = 0
             self._sync_segments_color((r, g, b), mark_on=True, reset_brightness=True)
@@ -431,7 +431,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
 
         if color_temp_kelvin is not None:
             kelvin = clamp(color_temp_kelvin, MIN_KELVIN, MAX_KELVIN)
-            await self.client.async_set_color_temp(kelvin)
+            await self.client.async_set_color_temp(kelvin, redundant=True)
             self.state.color_temp_kelvin = kelvin
             self._sync_segments_color(
                 kelvin_to_rgb(kelvin),
@@ -443,7 +443,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
 
         if brightness_pct is not None:
             pct = clamp(brightness_pct, 1, 100)
-            await self.client.async_set_brightness(pct)
+            await self.client.async_set_brightness(pct, redundant=True)
             self.state.brightness = pct
             self._sync_segments_brightness(pct)
 
@@ -880,8 +880,10 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         if not self.state.is_on:
             await self.client.async_turn(True)
             self.state.is_on = True
-        await self.client.async_set_scene(scene_id)
-        self.state.effect = f"Scene #{scene_id}"
+        matched_name = self._scene_name_by_code.get(scene_id)
+        scene_param = self.scenes[matched_name].scene_param if matched_name else ""
+        await self.client.async_set_scene(scene_id, scene_param)
+        self.state.effect = matched_name or f"Scene #{scene_id}"
         self._notify_state()
 
     async def async_send_music_mode(self, mode_id: int, sensitivity: int = 50) -> None:

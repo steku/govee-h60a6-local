@@ -11,9 +11,11 @@ import argparse
 import importlib.util
 import json
 from pathlib import Path
+import re
 import sys
 import types
 from typing import Any
+import urllib.parse
 import urllib.request
 
 COMPONENT_DIR = (
@@ -23,6 +25,8 @@ COMPONENT_DIR = (
 )
 DEFAULT_OUTPUT = COMPONENT_DIR / "scenes_h60a6.json"
 GOVEE_LIBRARY_URL = "https://app2.govee.com/appsku/v1/light-effect-libraries"
+MAX_LIBRARY_RESPONSE_BYTES = 2 * 1024 * 1024
+SKU_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 
 def _load_scenes_module() -> Any:
@@ -52,7 +56,10 @@ scenes_mod = _load_scenes_module()
 
 def fetch_raw_library(sku: str, timeout: float = 15.0) -> dict[str, Any]:
     """Download the Govee light-effect-libraries JSON payload for `sku`."""
-    url = f"{GOVEE_LIBRARY_URL}?sku={sku}"
+    if not SKU_RE.fullmatch(sku):
+        raise ValueError(f"Invalid Govee SKU format: {sku!r}")
+    query = urllib.parse.urlencode({"sku": sku})
+    url = f"{GOVEE_LIBRARY_URL}?{query}"
     req = urllib.request.Request(
         url,
         headers={
@@ -62,7 +69,12 @@ def fetch_raw_library(sku: str, timeout: float = 15.0) -> dict[str, Any]:
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        body = resp.read(MAX_LIBRARY_RESPONSE_BYTES + 1)
+        if len(body) > MAX_LIBRARY_RESPONSE_BYTES:
+            raise ValueError(
+                f"Scene library response exceeded {MAX_LIBRARY_RESPONSE_BYTES} bytes"
+            )
+        return json.loads(body.decode("utf-8"))
 
 
 def main() -> int:

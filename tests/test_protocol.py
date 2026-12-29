@@ -586,6 +586,87 @@ class TestGoveeProtocol(unittest.TestCase):
             self.assertIn("Scene: Aurora", loaded)
             self.assertEqual(loaded["Scene: Rainbow B"].scene_code, 10191)
 
+    def test_security_hardening_and_crypto_parity(self) -> None:
+        # 1. AES-128-ECB parity between cryptography C backend and pure-Python fallback
+        snoop_key = bytes.fromhex("1c4976a4d1fe2c5986b3e10e3b6996c3")
+        pkt20 = protocol.build_ble_power_packet(True)
+        sunrise_b64 = (
+            "UCABAQFDAAGyAAOlAAYADwD/AAAEBQYHHR4fICEiIyQlJicdAP8iAQgaGxwoKSor"
+            "RkdISUpLTE1OT1BRUmdoaWprbG1uMAD/WAECAxQVFhcYGSwtLi8wMUFCQ0RFU1RV"
+            "VldYYmNkZWZvcHFyc3h5ent8fX5/gIGCg4QBAP+EAQkeAP+XAQEKDxAREhMyMzQ1"
+            "Njw9Pj9AWVpbXF1eX2BhdHV2dwoA/6cBAAsMDQ43ODk6OwIAZAEQJwAAAAA="
+        )
+        pkt195 = protocol.build_ble_multipacket_scene_packets(19075, sunrise_b64)[0]
+        self.assertTrue(protocol._HAS_CRYPTOGRAPHY)
+        orig_flag = protocol._HAS_CRYPTOGRAPHY
+        try:
+            for sample in (pkt20, pkt195):
+                protocol._HAS_CRYPTOGRAPHY = True
+                enc_c = protocol.govee_ble_encrypt(sample, snoop_key)
+                dec_c = protocol.govee_ble_decrypt(enc_c, snoop_key)
+                protocol._HAS_CRYPTOGRAPHY = False
+                enc_py = protocol.govee_ble_encrypt(sample, snoop_key)
+                dec_py = protocol.govee_ble_decrypt(enc_py, snoop_key)
+                self.assertEqual(enc_c, enc_py)
+                self.assertEqual(dec_c, sample)
+                self.assertEqual(dec_py, sample)
+        finally:
+            protocol._HAS_CRYPTOGRAPHY = orig_flag
+
+        # 2. Oversized UDP LAN datagrams rejected
+        oversized = b'{"msg":{"cmd":"devStatus","data":{"onOff":1,"pad":"' + (
+            b"a" * (protocol.MAX_LAN_DATAGRAM_BYTES + 64)
+        ) + b'"}}}'
+        self.assertIsNone(protocol.parse_lan_response(oversized))
+
+        # 3. Malformed devStatus payloads return None instead of crashing;
+        # missing/None color defaults to {} for firmwares that omit it
+        for bad_payload in (
+            {"onOff": "bad", "color": {"r": 1, "g": 2, "b": 3}},
+            {"onOff": 1, "color": []},
+            {"onOff": 1, "color": {"r": 1, "g": 2, "b": 3}, "brightness": "oops"},
+            {"onOff": 1, "color": {"r": "x", "g": 2, "b": 3}},
+        ):
+            self.assertIsNone(protocol.parse_status_response(bad_payload))
+        status_no_color = protocol.parse_status_response(
+            {"onOff": 1, "brightness": 50, "colorTemInKelvin": 3000}
+        )
+        self.assertIsNotNone(status_no_color)
+        assert status_no_color is not None
+        self.assertTrue(status_no_color.is_on)
+        self.assertEqual(status_no_color.brightness, 50)
+        self.assertEqual(status_no_color.color_temp_kelvin, 3000)
+        status_none_color = protocol.parse_status_response(
+            {"onOff": 0, "color": None}
+        )
+        self.assertIsNotNone(status_none_color)
+        assert status_none_color is not None
+        self.assertFalse(status_none_color.is_on)
+
+        # 4. Scan response rejects invalid/broadcast/multicast IPs and falls back safely
+        dev = protocol.parse_scan_response(
+            {"ip": "http://evil.example/x", "sku": "H60A6"}, "192.0.2.10"
+        )
+        self.assertIsNotNone(dev)
+        assert dev is not None
+        self.assertEqual(dev.ip, "192.0.2.10")
+        self.assertIsNone(
+            protocol.parse_scan_response({"ip": "255.255.255.255"}, "0.0.0.0")
+        )
+        self.assertIsNone(
+            protocol.parse_scan_response({"ip": "239.255.255.250"}, "not-an-ip")
+        )
+
+        # 5. Scene library fetcher rejects invalid SKU query injection
+        fetch_spec = importlib.util.spec_from_file_location(
+            "_test_fetch_h60a6_scenes", ROOT / "tools" / "fetch_h60a6_scenes.py"
+        )
+        assert fetch_spec is not None and fetch_spec.loader is not None
+        fetch_mod = importlib.util.module_from_spec(fetch_spec)
+        fetch_spec.loader.exec_module(fetch_mod)
+        with self.assertRaises(ValueError):
+            fetch_mod.fetch_raw_library("H60A6&evil=1")
+
 
 if __name__ == "__main__":
     unittest.main()

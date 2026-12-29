@@ -145,6 +145,7 @@ def _install_ha_stubs() -> None:
         vol.All = lambda *a: a
         vol.Coerce = lambda t: t
         vol.Range = lambda **kw: kw
+        vol.Length = lambda **kw: kw
         vol.In = lambda x: x
         vol.ExactSequence = lambda x: x
 
@@ -173,8 +174,12 @@ def _install_ha_stubs() -> None:
         options: dict[str, Any] = field(default_factory=dict)
         unique_id: str | None = None
 
+    class ConfigFlow:
+        def __init_subclass__(cls, domain: str | None = None, **kwargs: Any) -> None:
+            super().__init_subclass__(**kwargs)
+
     ce_mod.ConfigEntry = ConfigEntry
-    ce_mod.ConfigFlow = type("ConfigFlow", (), {})
+    ce_mod.ConfigFlow = ConfigFlow
     ce_mod.OptionsFlow = type("OptionsFlow", (), {})
 
     # homeassistant.core
@@ -1131,6 +1136,292 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
             coord = GoveeH60A6Coordinator(hass, entry, client, scenes=loaded)
         self.assertEqual(len(coord.scenes), 86)
         await coord.async_shutdown_tasks()
+
+    async def test_reliability_ble_retry_devstatus_retry_and_coalescing(self) -> None:
+        """Verify stale BLE reconnect retry, devStatus retry, slider coalescing, and E701 enforcement."""
+        from custom_components.govee_h60a6_local.const import TRANSPORT_WIFI_ONLY
+        from custom_components.govee_h60a6_local.protocol import build_ble_power_packet
+        from custom_components.govee_h60a6_local.transport import (
+            GoveeBleTransport,
+            GoveeH60A6Client,
+            GoveeTransportError,
+        )
+
+        # 1. BLE write reconnects and retries once on a stale connection
+        attempts = 0
+        written_ok: list[bytes] = []
+
+        class FlakyOnceBleClient(FakeBleClient):
+            async def write_gatt_char(
+                self, uuid: str, data: bytes, response: bool = False
+            ) -> None:
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise RuntimeError("stale GATT handle")
+                written_ok.append(bytes(data))
+
+        ble = GoveeBleTransport(
+            "AA:BB:CC:DD:EE:FF",
+            idle_timeout=0,
+            client_factory=lambda: FlakyOnceBleClient(),
+        )
+        pkt = build_ble_power_packet(True)
+        await ble.async_send_packets([pkt])
+        self.assertEqual(attempts, 2)
+        self.assertEqual(written_ok, [pkt])
+
+        # 2. devStatus query resends once when the first datagram is dropped
+        orig_received = self.mock_device.datagram_received
+        status_seen = 0
+
+        def _drop_first_status(data: bytes, addr: tuple[str, int]) -> None:
+            nonlocal status_seen
+            msg = json.loads(data.decode("utf-8"))["msg"]
+            if msg["cmd"] == "devStatus":
+                status_seen += 1
+                if status_seen == 1:
+                    return
+            orig_received(data, addr)
+
+        self.mock_device.datagram_received = _drop_first_status  # type: ignore[method-assign]
+        try:
+            status = await self.hub.async_query_status("127.0.0.1", timeout=0.6)
+            self.assertIsNotNone(status)
+            self.assertEqual(status_seen, 2)
+        finally:
+            self.mock_device.datagram_received = orig_received  # type: ignore[method-assign]
+
+        # 3. Rapid concurrent brightness slider updates coalesce obsolete intermediate values
+        client = GoveeH60A6Client(
+            host="127.0.0.1",
+            hub=self.hub,
+            transport_mode=TRANSPORT_WIFI_ONLY,
+            command_delay_ms=40,
+        )
+        # Prime the pacing window (like an in-progress slider drag)
+        await client.async_set_brightness(5)
+        await asyncio.sleep(0.01)
+        self.mock_device.received_commands.clear()
+        await asyncio.gather(
+            client.async_set_brightness(10),
+            client.async_set_brightness(25),
+            client.async_set_brightness(50),
+            client.async_set_brightness(80),
+        )
+        await asyncio.sleep(0.05)
+        b_cmds = [
+            m["data"]["value"]
+            for m in self.mock_device.received_commands
+            if m["cmd"] == "brightness"
+        ]
+        self.assertEqual(b_cmds, [80])
+
+        # 4. Encrypted device refusing E701 after prior encrypted session raises instead of plaintext downgrade
+        class SilentBleClient(FakeBleClient):
+            pass
+
+        ble_enc = GoveeBleTransport("AA:BB:CC:DD:EE:FF", idle_timeout=0)
+        ble_enc._encryption_required = True
+        silent = SilentBleClient()
+        await silent.connect()
+        orig_wait_for = asyncio.wait_for
+
+        async def _fast_timeout(coro: Any, timeout: float | None = None) -> Any:
+            if hasattr(coro, "close"):
+                coro.close()
+            raise TimeoutError("simulated E701 timeout")
+
+        asyncio.wait_for = _fast_timeout  # type: ignore[assignment]
+        try:
+            with self.assertRaises(GoveeTransportError):
+                await ble_enc._async_handshake(silent)
+        finally:
+            asyncio.wait_for = orig_wait_for  # type: ignore[assignment]
+
+    async def test_audit_security_retry_validation_and_pacing(self) -> None:
+        from custom_components.govee_h60a6_local import config_flow
+        from custom_components.govee_h60a6_local.const import (
+            CONF_BLE_ADDRESS,
+            CONF_HOST,
+            TRANSPORT_BLE_ONLY,
+            TRANSPORT_WIFI_ONLY,
+            TRANSPORT_WIFI_PREFERRED,
+        )
+        from custom_components.govee_h60a6_local.coordinator import (
+            GoveeH60A6Coordinator,
+        )
+        from custom_components.govee_h60a6_local.protocol import (
+            build_ble_multipacket_scene_packets,
+        )
+        from custom_components.govee_h60a6_local.scenes import load_h60a6_scenes
+        from custom_components.govee_h60a6_local.transport import (
+            GoveeBleTransport,
+            GoveeH60A6Client,
+            GoveeTransportError,
+        )
+
+        # 1. BLE async_query_status retries once on stale GATT handle and succeeds
+        query_attempts = 0
+
+        class FlakyStatusBleClient(FakeBleClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self._notify_cb: Any = None
+
+            async def start_notify(self, _uuid: str, cb: Any) -> None:
+                self._notify_cb = cb
+
+            async def write_gatt_char(
+                self, uuid: str, data: bytes, response: bool = False
+            ) -> None:
+                nonlocal query_attempts
+                query_attempts += 1
+                if query_attempts == 1:
+                    raise RuntimeError("stale handle on query")
+                # Emit minimal valid terminating 0xAC frame
+                if self._notify_cb is not None:
+                    self._notify_cb(uuid, bytearray([0xAC, 0xFF] + [0] * 18))
+
+        ble_q = GoveeBleTransport(
+            "AA:BB:CC:DD:EE:FF",
+            idle_timeout=0,
+            client_factory=lambda: FlakyStatusBleClient(),
+        )
+        frames = await ble_q.async_query_status(timeout=0.5)
+        self.assertEqual(query_attempts, 2)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0][:2], bytes([0xAC, 0xFF]))
+
+        # 2. _ensure_connected refuses plaintext downgrade when start_notify fails on encrypted device
+        class FailingNotifyBleClient(FakeBleClient):
+            async def start_notify(self, _uuid: str, _cb: Any) -> None:
+                raise RuntimeError("GATT notify error")
+
+        ble_no_downgrade = GoveeBleTransport("AA:BB:CC:DD:EE:FF", idle_timeout=0)
+        ble_no_downgrade._encryption_required = True
+        orig_bleak_mod = sys.modules.get("bleak")
+        fake_bleak = types.ModuleType("bleak")
+
+        def _make_failing_client(*_args: Any, **_kwargs: Any) -> FailingNotifyBleClient:
+            return FailingNotifyBleClient()
+
+        fake_bleak.BleakClient = _make_failing_client  # type: ignore[attr-defined]
+        sys.modules["bleak"] = fake_bleak
+        try:
+            with self.assertRaises(GoveeTransportError):
+                await ble_no_downgrade._ensure_connected()
+        finally:
+            if orig_bleak_mod is None:
+                sys.modules.pop("bleak", None)
+            else:
+                sys.modules["bleak"] = orig_bleak_mod
+
+        # 3. Config flow host/MAC/transport validation
+        for valid_host in ("192.0.2.10", "10.0.0.5", "govee-light.local", "lamp1"):
+            self.assertTrue(config_flow._validate_host(valid_host), valid_host)
+        for bad_host in (
+            "",
+            "http://192.0.2.10",
+            "user@192.0.2.10",
+            "192.0.2.10/path",
+            "192.0.2.10:4003",
+            "0.0.0.0",
+            "255.255.255.255",
+            "239.255.255.250",
+            "999.1.1.1",
+            "bad host",
+        ):
+            self.assertFalse(config_flow._validate_host(bad_host), bad_host)
+
+        self.assertEqual(
+            config_flow._validate_connection_fields(
+                "192.0.2.10", "AA:BB:CC:DD:EE:FF", TRANSPORT_WIFI_PREFERRED
+            ),
+            {},
+        )
+        self.assertEqual(
+            config_flow._validate_connection_fields(
+                "192.0.2.10", "NOT-A-MAC", TRANSPORT_WIFI_PREFERRED
+            ),
+            {CONF_BLE_ADDRESS: "invalid_mac"},
+        )
+        self.assertEqual(
+            config_flow._validate_connection_fields(
+                "bad/host", "", TRANSPORT_WIFI_ONLY
+            ),
+            {CONF_HOST: "invalid_host"},
+        )
+        self.assertEqual(
+            config_flow._validate_connection_fields("", "", TRANSPORT_BLE_ONLY),
+            {CONF_BLE_ADDRESS: "ble_required"},
+        )
+        self.assertEqual(
+            config_flow._validate_connection_fields("", "", TRANSPORT_WIFI_ONLY),
+            {CONF_HOST: "host_required"},
+        )
+
+        # 4. coordinator.async_send_scene_id uses bundled scene_param (Forest 19073 -> 0xA3 frames)
+        recorded_ble: list[bytes] = []
+
+        class RecordingBle(FakeBleClient):
+            async def write_gatt_char(
+                self, uuid: str, data: bytes, response: bool = False
+            ) -> None:
+                recorded_ble.append(bytes(data))
+
+        ble_rec = GoveeBleTransport(
+            "AA:BB:CC:DD:EE:FF",
+            idle_timeout=0,
+            client_factory=lambda: RecordingBle(),
+        )
+        ble_client = GoveeH60A6Client(
+            host=None,
+            hub=None,
+            ble_transport=ble_rec,
+            transport_mode=TRANSPORT_BLE_ONLY,
+        )
+        scenes = load_h60a6_scenes()
+        forest_key, forest_scene = next(
+            (k, sc) for k, sc in scenes.items() if sc.scene_code == 19073
+        )
+        expected_forest = build_ble_multipacket_scene_packets(
+            19073, forest_scene.scene_param
+        )
+        from homeassistant.config_entries import ConfigEntry
+        from homeassistant.core import HomeAssistant
+
+        entry = ConfigEntry(
+            entry_id="audit_scene_test",
+            data={
+                CONF_BLE_ADDRESS: "AA:BB:CC:DD:EE:FF",
+                "transport_mode": TRANSPORT_BLE_ONLY,
+            },
+        )
+        coord = GoveeH60A6Coordinator(
+            hass=HomeAssistant(),
+            entry=entry,
+            client=ble_client,
+            scenes=scenes,
+        )
+        coord.state.is_on = True
+        await coord.async_send_scene_id(19073)
+        self.assertEqual(recorded_ble, expected_forest)
+        self.assertEqual(recorded_ble[0][0], 0xA3)
+        self.assertEqual(coord.state.effect, forest_key)
+
+        # 5. Skipped stale Wi-Fi commands do not advance _last_wifi_cmd_ts
+        pace_client = GoveeH60A6Client(
+            host="127.0.0.1",
+            hub=self.hub,
+            transport_mode=TRANSPORT_WIFI_ONLY,
+            command_delay_ms=10,
+        )
+        sentinel_ts = 123.45
+        pace_client._last_wifi_cmd_ts = sentinel_ts
+        sent = await pace_client._send_wifi_payload(b"{}", is_stale=lambda: True)
+        self.assertFalse(sent)
+        self.assertEqual(pace_client._last_wifi_cmd_ts, sentinel_ts)
 
 
 if __name__ == "__main__":

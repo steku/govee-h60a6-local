@@ -39,6 +39,7 @@
       "no_devices_found": "No Govee LAN devices replied to multicast scan. You can configure the IP manually below.",
       "port_in_use": "UDP port 4002 is already bound by another process (such as govee2mqtt). Stop the conflicting service or choose another port.",
       "invalid_mac": "Invalid Bluetooth MAC address format (expected AA:BB:CC:DD:EE:FF).",
+      "invalid_host": "Invalid IP address or hostname.",
       "ble_required": "Bluetooth MAC address is required when Transport Preference is set to BLE only.",
       "host_required": "Wi-Fi IP address is required when Wi-Fi transport is selected."
     },
@@ -62,7 +63,10 @@
       }
     },
     "error": {
-      "invalid_mac": "Invalid Bluetooth MAC address format (expected AA:BB:CC:DD:EE:FF)."
+      "invalid_mac": "Invalid Bluetooth MAC address format (expected AA:BB:CC:DD:EE:FF).",
+      "invalid_host": "Invalid IP address or hostname.",
+      "ble_required": "Bluetooth MAC address is required when Transport Preference is set to BLE only.",
+      "host_required": "Wi-Fi IP address is required when Wi-Fi transport is selected."
     }
   },
   "selector": {

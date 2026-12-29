@@ -38,12 +38,14 @@ from .const import (
     TRANSPORT_WIFI_PREFERRED,
 )
 from .protocol import (
+    MAX_LAN_DATAGRAM_BYTES,
     DiscoveredDevice,
     GoveeBleStatus,
     GoveeDeviceStatus,
     build_ble_brightness_packet,
     build_ble_color_temp_packet,
     build_ble_handshake_packet,
+    build_ble_heartbeat_packet,
     build_ble_keepalive_packet,
     build_ble_multipacket_scene_packets,
     build_ble_music_mode_packet,
@@ -141,11 +143,6 @@ class GoveeLanHub:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                if hasattr(socket, "SO_REUSEPORT"):
-                    try:
-                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-                    except OSError:
-                        pass
                 try:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
                 except OSError:
@@ -232,7 +229,13 @@ class GoveeLanHub:
         self._status_waiters.setdefault(host, []).append(fut)
         try:
             self.send_command(host, build_status_payload())
-            return await asyncio.wait_for(fut, timeout=timeout)
+            first_wait = min(1.0, timeout * 0.5)
+            await asyncio.wait({fut}, timeout=first_wait)
+            if fut.done():
+                return fut.result()
+            self.send_command(host, build_status_payload())
+            remaining = max(0.1, timeout - first_wait)
+            return await asyncio.wait_for(fut, timeout=remaining)
         except (TimeoutError, asyncio.TimeoutError) as err:
             raise TimeoutError(
                 f"Timed out after {timeout:.1f}s waiting for devStatus from {host}"
@@ -282,6 +285,13 @@ class GoveeLanHub:
 
     def _handle_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
         sender_ip = addr[0]
+        if len(data) > MAX_LAN_DATAGRAM_BYTES:
+            _LOGGER.debug(
+                "Ignoring oversized UDP packet (%d bytes) from %s",
+                len(data),
+                sender_ip,
+            )
+            return
         parsed = parse_lan_response(data)
         if parsed is None:
             _LOGGER.debug("Ignoring non-Govee UDP packet from %s", sender_ip)
@@ -336,9 +346,12 @@ class GoveeBleTransport:
         self._client: Any | None = None
         self._lock = asyncio.Lock()
         self._disconnect_timer: asyncio.TimerHandle | None = None
+        self._disconnect_task: asyncio.Task[None] | None = None
         self._session_key: bytes | None = None
+        self._encryption_required: bool = False
         self._handshake_future: asyncio.Future[bytes] | None = None
         self._handshake_expected_step: int | None = None
+        self._keepalive_task: asyncio.Task[None] | None = None
         self._ac_frames: list[bytes] = []
         self._ac_done: asyncio.Future[list[bytes]] | None = None
 
@@ -347,6 +360,7 @@ class GoveeBleTransport:
         return bool(self._client is not None and getattr(self._client, "is_connected", False))
 
     async def _ensure_connected(self) -> Any:
+        self._cancel_idle_disconnect()
         if self.is_connected:
             return self._client
 
@@ -396,13 +410,22 @@ class GoveeBleTransport:
         try:
             await self._client.start_notify(BLE_NOTIFY_CHAR_UUID, self._on_notify)
             await self._async_handshake(self._client)
+        except GoveeTransportError:
+            await self._disconnect_unlocked()
+            raise
         except Exception as err:
+            if self._encryption_required:
+                await self._disconnect_unlocked()
+                raise GoveeTransportError(
+                    f"BLE notify/handshake failed for {self.address}: {err}"
+                ) from err
             _LOGGER.debug("BLE notify/handshake skipped for %s: %s", self.address, err)
 
         return self._client
 
     def _on_disconnected(self, _client: Any) -> None:
         _LOGGER.debug("Govee BLE disconnected from %s", self.address)
+        self._stop_keepalive()
         self._client = None
         self._session_key = None
         if self._handshake_future is not None and not self._handshake_future.done():
@@ -455,14 +478,25 @@ class GoveeBleTransport:
         loop = asyncio.get_running_loop()
         self._session_key = None
         try:
-            fut1: asyncio.Future[bytes] = loop.create_future()
-            self._handshake_expected_step = 0x01
-            self._handshake_future = fut1
+            dec1: bytes | None = None
             tx1 = govee_ble_encrypt(build_ble_handshake_packet(0x01), BLE_HANDSHAKE_PSK)
-            await client.write_gatt_char(BLE_WRITE_CHAR_UUID, tx1, response=False)
-            try:
-                dec1 = await asyncio.wait_for(fut1, timeout=2.0)
-            except (TimeoutError, asyncio.TimeoutError):
+            for attempt in range(2):
+                fut1: asyncio.Future[bytes] = loop.create_future()
+                self._handshake_expected_step = 0x01
+                self._handshake_future = fut1
+                await client.write_gatt_char(BLE_WRITE_CHAR_UUID, tx1, response=False)
+                try:
+                    dec1 = await asyncio.wait_for(fut1, timeout=1.5)
+                    break
+                except (TimeoutError, asyncio.TimeoutError):
+                    if attempt == 0:
+                        await asyncio.sleep(0.1)
+
+            if dec1 is None:
+                if self._encryption_required:
+                    raise GoveeTransportError(
+                        f"BLE E701 handshake timed out for {self.address}"
+                    )
                 _LOGGER.debug(
                     "Govee BLE %s did not respond to E701 handshake; using plaintext",
                     self.address,
@@ -484,50 +518,124 @@ class GoveeBleTransport:
                 pass
 
             self._session_key = session_key
+            self._encryption_required = True
             _LOGGER.debug("Govee BLE %s negotiated encrypted session", self.address)
         finally:
             self._handshake_future = None
             self._handshake_expected_step = None
 
-    def _schedule_idle_disconnect(self) -> None:
+    def _stop_keepalive(self) -> None:
+        if self._keepalive_task is not None and not self._keepalive_task.done():
+            self._keepalive_task.cancel()
+        self._keepalive_task = None
+
+    def _start_keepalive(self) -> None:
+        if self._idle_timeout <= 0:
+            return
+        if self._keepalive_task is not None and not self._keepalive_task.done():
+            return
+        loop = asyncio.get_running_loop()
+        self._keepalive_task = loop.create_task(self._keepalive_loop())
+
+    async def _keepalive_loop(self) -> None:
+        pkt = build_ble_heartbeat_packet()
+        try:
+            while self.is_connected:
+                await asyncio.sleep(4.0)
+                if not self.is_connected:
+                    break
+                if self._lock.locked():
+                    continue
+                async with self._lock:
+                    if not self.is_connected or self._client is None:
+                        break
+                    wire = (
+                        govee_ble_encrypt(pkt, self._session_key)
+                        if self._session_key is not None
+                        else pkt
+                    )
+                    await self._client.write_gatt_char(
+                        BLE_WRITE_CHAR_UUID, wire, response=False
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            _LOGGER.debug("BLE keepalive stopped for %s: %s", self.address, err)
+
+    def _cancel_idle_disconnect(self) -> None:
         if self._disconnect_timer is not None:
             self._disconnect_timer.cancel()
+            self._disconnect_timer = None
+        if self._disconnect_task is not None:
+            if (
+                not self._disconnect_task.done()
+                and self._disconnect_task is not asyncio.current_task()
+            ):
+                self._disconnect_task.cancel()
+            self._disconnect_task = None
+
+    async def _run_idle_disconnect(self) -> None:
+        try:
+            await self.async_disconnect()
+        finally:
+            if self._disconnect_task is asyncio.current_task():
+                self._disconnect_task = None
+
+    def _trigger_idle_disconnect(self) -> None:
+        self._disconnect_timer = None
+        loop = asyncio.get_running_loop()
+        self._disconnect_task = loop.create_task(self._run_idle_disconnect())
+
+    def _schedule_idle_disconnect(self) -> None:
+        self._cancel_idle_disconnect()
         if self._idle_timeout <= 0:
             return
         loop = asyncio.get_running_loop()
         self._disconnect_timer = loop.call_later(
             self._idle_timeout,
-            lambda: asyncio.create_task(self.async_disconnect()),
+            self._trigger_idle_disconnect,
         )
 
     async def async_send_packets(self, packets: list[bytes]) -> None:
-        """Write one or more 20-byte packets to the Govee BLE write characteristic."""
+        """Write one or more Govee BLE packets, reconnecting and retrying once on stale handles."""
         async with self._lock:
-            try:
-                client = await self._ensure_connected()
-                for idx, packet in enumerate(packets):
-                    wire_packet = (
-                        govee_ble_encrypt(packet, self._session_key)
-                        if self._session_key is not None
-                        else packet
-                    )
-                    await client.write_gatt_char(
-                        BLE_WRITE_CHAR_UUID, wire_packet, response=False
-                    )
-                    if idx + 1 < len(packets):
-                        next_pkt = packets[idx + 1]
-                        if packet[0] in (0xA3, 0xA4) and next_pkt[0] == 0x33:
-                            await asyncio.sleep(0.22)
-                        elif packet[0] in (0xA3, 0xA4):
-                            await asyncio.sleep(0.015)
-                        else:
-                            await asyncio.sleep(0.03)
-                self._schedule_idle_disconnect()
-            except Exception as err:
-                await self._disconnect_unlocked()
-                raise GoveeTransportError(
-                    f"BLE write to {self.address} failed: {err}"
-                ) from err
+            last_err: Exception | None = None
+            for attempt in range(2):
+                try:
+                    client = await self._ensure_connected()
+                    for idx, packet in enumerate(packets):
+                        wire_packet = (
+                            govee_ble_encrypt(packet, self._session_key)
+                            if self._session_key is not None
+                            else packet
+                        )
+                        await client.write_gatt_char(
+                            BLE_WRITE_CHAR_UUID, wire_packet, response=False
+                        )
+                        if idx + 1 < len(packets):
+                            next_pkt = packets[idx + 1]
+                            if packet[0] in (0xA3, 0xA4) and next_pkt[0] == 0x33:
+                                await asyncio.sleep(0.22)
+                            elif packet[0] in (0xA3, 0xA4):
+                                await asyncio.sleep(0.015)
+                            else:
+                                await asyncio.sleep(0.03)
+                    self._schedule_idle_disconnect()
+                    self._start_keepalive()
+                    return
+                except Exception as err:
+                    last_err = err
+                    await self._disconnect_unlocked()
+                    if attempt == 0:
+                        _LOGGER.debug(
+                            "BLE write to %s failed (%s); reconnecting and retrying once",
+                            self.address,
+                            err,
+                        )
+                        continue
+            raise GoveeTransportError(
+                f"BLE write to {self.address} failed: {last_err}"
+            ) from last_err
 
     async def async_keepalive(self) -> None:
         """Send BLE keepalive heartbeat packet."""
@@ -536,32 +644,43 @@ class GoveeBleTransport:
     async def async_query_status(self, timeout: float = 3.0) -> list[bytes]:
         """Query full live H60A6 status over BLE (`ac 03 03 41 30 a5`)."""
         async with self._lock:
-            try:
-                client = await self._ensure_connected()
-                loop = asyncio.get_running_loop()
-                self._ac_frames = []
-                fut: asyncio.Future[list[bytes]] = loop.create_future()
-                self._ac_done = fut
-                pkt = build_ble_status_query_packet()
-                wire_packet = (
-                    govee_ble_encrypt(pkt, self._session_key)
-                    if self._session_key is not None
-                    else pkt
-                )
-                await client.write_gatt_char(
-                    BLE_WRITE_CHAR_UUID, wire_packet, response=False
-                )
-                frames = await asyncio.wait_for(fut, timeout=timeout)
-                self._schedule_idle_disconnect()
-                return frames
-            except Exception as err:
-                await self._disconnect_unlocked()
-                raise GoveeTransportError(
-                    f"BLE status query to {self.address} failed: {err}"
-                ) from err
-            finally:
-                self._ac_done = None
-                self._ac_frames = []
+            last_err: Exception | None = None
+            for attempt in range(2):
+                try:
+                    client = await self._ensure_connected()
+                    loop = asyncio.get_running_loop()
+                    self._ac_frames = []
+                    fut: asyncio.Future[list[bytes]] = loop.create_future()
+                    self._ac_done = fut
+                    pkt = build_ble_status_query_packet()
+                    wire_packet = (
+                        govee_ble_encrypt(pkt, self._session_key)
+                        if self._session_key is not None
+                        else pkt
+                    )
+                    await client.write_gatt_char(
+                        BLE_WRITE_CHAR_UUID, wire_packet, response=False
+                    )
+                    frames = await asyncio.wait_for(fut, timeout=timeout)
+                    self._schedule_idle_disconnect()
+                    self._start_keepalive()
+                    return frames
+                except Exception as err:
+                    last_err = err
+                    await self._disconnect_unlocked()
+                    if attempt == 0:
+                        _LOGGER.debug(
+                            "BLE status query to %s failed (%s); reconnecting and retrying once",
+                            self.address,
+                            err,
+                        )
+                        continue
+                finally:
+                    self._ac_done = None
+                    self._ac_frames = []
+            raise GoveeTransportError(
+                f"BLE status query to {self.address} failed: {last_err}"
+            ) from last_err
 
     async def async_disconnect(self) -> None:
         """Disconnect cleanly from the BLE peripheral."""
@@ -569,9 +688,8 @@ class GoveeBleTransport:
             await self._disconnect_unlocked()
 
     async def _disconnect_unlocked(self) -> None:
-        if self._disconnect_timer is not None:
-            self._disconnect_timer.cancel()
-            self._disconnect_timer = None
+        self._stop_keepalive()
+        self._cancel_idle_disconnect()
         client = self._client
         self._client = None
         self._session_key = None
@@ -622,6 +740,8 @@ class GoveeH60A6Client:
         self._last_wifi_cmd_ts = 0.0
         self._wifi_healthy = bool(self.host)
         self._consecutive_wifi_failures = 0
+        self._brightness_gen = 0
+        self._color_gen = 0
         self.active_transport: str = "offline"
 
     @property
@@ -647,24 +767,36 @@ class GoveeH60A6Client:
         elapsed = now - self._last_wifi_cmd_ts
         if elapsed < self.command_delay_s:
             await asyncio.sleep(self.command_delay_s - elapsed)
-        self._last_wifi_cmd_ts = time.monotonic()
 
-    async def _send_wifi_payload(self, payload: bytes) -> None:
+    async def _send_wifi_payload(
+        self,
+        payload: bytes,
+        *,
+        is_stale: Callable[[], bool] | None = None,
+    ) -> bool:
         if not self.wifi_enabled or self.hub is None or not self.host:
             raise GoveeTransportError("Wi-Fi LAN transport is not configured")
         if not self.hub.is_running:
             await self.hub.async_start()
         await self._pace_wifi()
+        if is_stale is not None and is_stale():
+            return False
         self.hub.send_command(self.host, payload)
+        self._last_wifi_cmd_ts = time.monotonic()
         self.active_transport = "wifi" if self.hub.receive_enabled else "wifi_send_only"
+        return True
 
     async def _dispatch(
         self,
         wifi_payload: bytes | None,
         ble_packets: list[bytes] | None,
+        *,
+        is_stale: Callable[[], bool] | None = None,
     ) -> str:
         """Dispatch a command preferring Wi-Fi LAN and falling back to BLE."""
         async with self._cmd_lock:
+            if is_stale is not None and is_stale():
+                return self.active_transport
             errors: list[str] = []
 
             # If Wi-Fi is preferred and has not been marked down (or BLE isn't available),
@@ -672,8 +804,8 @@ class GoveeH60A6Client:
             if self.wifi_enabled and wifi_payload is not None:
                 if self._wifi_healthy or not self.ble_enabled:
                     try:
-                        await self._send_wifi_payload(wifi_payload)
-                        return "wifi"
+                        sent = await self._send_wifi_payload(wifi_payload, is_stale=is_stale)
+                        return "wifi" if sent else self.active_transport
                     except Exception as err:
                         self._consecutive_wifi_failures += 1
                         if self._consecutive_wifi_failures >= 2:
@@ -744,11 +876,13 @@ class GoveeH60A6Client:
             if self._consecutive_wifi_failures >= 2:
                 self._wifi_healthy = False
             if self.ble_enabled:
-                self.active_transport = "ble"
+                if not self._wifi_healthy:
+                    self.active_transport = "ble"
                 _LOGGER.debug(
-                    "Wi-Fi devStatus failed for %s (%s); BLE fallback ready",
+                    "Wi-Fi devStatus failed for %s (%s, failures=%d); BLE fallback ready",
                     self.host,
                     err,
+                    self._consecutive_wifi_failures,
                 )
                 return None
             self.active_transport = "offline"
@@ -778,25 +912,61 @@ class GoveeH60A6Client:
                     pass
         return used
 
-    async def async_set_brightness(self, brightness_pct: int) -> str:
-        """Set overall brightness (1..100%)."""
-        return await self._dispatch(
+    async def _dispatch_coalesced(
+        self,
+        wifi_payload: bytes,
+        ble_packet: bytes,
+        *,
+        is_stale: Callable[[], bool],
+        redundant: bool,
+    ) -> str:
+        used = await self._dispatch(wifi_payload, [ble_packet], is_stale=is_stale)
+        if redundant and used == "wifi" and self.command_delay_s > 0 and not is_stale():
+            async with self._cmd_lock:
+                if not is_stale():
+                    try:
+                        await self._send_wifi_payload(wifi_payload, is_stale=is_stale)
+                    except Exception:
+                        pass
+        return used
+
+    async def async_set_brightness(
+        self, brightness_pct: int, *, redundant: bool = False
+    ) -> str:
+        """Set overall brightness (1..100%), coalescing rapid queued slider updates."""
+        self._brightness_gen += 1
+        gen = self._brightness_gen
+        return await self._dispatch_coalesced(
             build_brightness_payload(brightness_pct),
-            [build_ble_brightness_packet(brightness_pct)],
+            build_ble_brightness_packet(brightness_pct),
+            is_stale=lambda: gen != self._brightness_gen,
+            redundant=redundant,
         )
 
-    async def async_set_rgb(self, r: int, g: int, b: int) -> str:
-        """Set solid RGB color (0..255 per channel)."""
-        return await self._dispatch(
+    async def async_set_rgb(
+        self, r: int, g: int, b: int, *, redundant: bool = False
+    ) -> str:
+        """Set solid RGB color (0..255 per channel), coalescing rapid queued updates."""
+        self._color_gen += 1
+        gen = self._color_gen
+        return await self._dispatch_coalesced(
             build_color_payload(r, g, b),
-            [build_ble_rgb_packet(r, g, b)],
+            build_ble_rgb_packet(r, g, b),
+            is_stale=lambda: gen != self._color_gen,
+            redundant=redundant,
         )
 
-    async def async_set_color_temp(self, kelvin: int) -> str:
-        """Set white color temperature in Kelvin (2200K..6500K)."""
-        return await self._dispatch(
+    async def async_set_color_temp(
+        self, kelvin: int, *, redundant: bool = False
+    ) -> str:
+        """Set white color temperature in Kelvin (2200K..6500K), coalescing rapid updates."""
+        self._color_gen += 1
+        gen = self._color_gen
+        return await self._dispatch_coalesced(
             build_color_temp_payload(kelvin),
-            [build_ble_color_temp_packet(kelvin)],
+            build_ble_color_temp_packet(kelvin),
+            is_stale=lambda: gen != self._color_gen,
+            redundant=redundant,
         )
 
     async def _dispatch_ptreal_packets(self, packets: list[bytes]) -> str:

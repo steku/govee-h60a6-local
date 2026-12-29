@@ -11,10 +11,27 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass, field
 from functools import lru_cache
+import ipaddress
 import json
 import math
 import os
 from typing import Any
+
+try:
+    from cryptography.hazmat.primitives.ciphers import (
+        Cipher as _CryptoCipher,
+        algorithms as _crypto_algorithms,
+        modes as _crypto_modes,
+    )
+
+    _HAS_CRYPTOGRAPHY = True
+except ImportError:  # pragma: no cover - fallback for zero-dependency CLI/tests
+    _CryptoCipher = None  # type: ignore[assignment]
+    _crypto_algorithms = None  # type: ignore[assignment]
+    _crypto_modes = None  # type: ignore[assignment]
+    _HAS_CRYPTOGRAPHY = False
+
+MAX_LAN_DATAGRAM_BYTES = 4096
 
 from .const import (
     ALL_FIXTURE_SEGMENTS_MASK,
@@ -272,6 +289,11 @@ def parse_hex_to_ble_packet(hex_str: str) -> bytes:
 def build_ble_keepalive_packet() -> bytes:
     """Build BLE heartbeat packet (`aa 01 ...`)."""
     return build_ble_packet([0xAA, 0x01])
+
+
+def build_ble_heartbeat_packet() -> bytes:
+    """Build BLE idle session heartbeat packet (`aa 00 ...`, matching Govee app)."""
+    return build_ble_packet([0xAA, 0x00])
 
 
 def build_ble_power_packet(is_on: bool) -> bytes:
@@ -707,12 +729,18 @@ def _crypt_ble_blocks(packet: bytes, key: bytes, encrypt: bool) -> bytes:
         raise ValueError(f"Govee BLE key must be 16 bytes (got {len(key)})")
     if not packet:
         raise ValueError("Govee BLE packet cannot be empty")
-    block_fn = _aes128_encrypt_block if encrypt else _aes128_decrypt_block
     n_blocks = len(packet) // 16
-    out = bytearray()
-    for blk_idx in range(n_blocks):
-        out.extend(block_fn(packet[blk_idx * 16 : (blk_idx + 1) * 16], key))
     tail_offset = n_blocks * 16
+    out = bytearray()
+    if tail_offset > 0:
+        if _HAS_CRYPTOGRAPHY:
+            cipher = _CryptoCipher(_crypto_algorithms.AES(key), _crypto_modes.ECB())
+            ctx = cipher.encryptor() if encrypt else cipher.decryptor()
+            out.extend(ctx.update(packet[:tail_offset]) + ctx.finalize())
+        else:
+            block_fn = _aes128_encrypt_block if encrypt else _aes128_decrypt_block
+            for blk_idx in range(n_blocks):
+                out.extend(block_fn(packet[blk_idx * 16 : (blk_idx + 1) * 16], key))
     if tail_offset < len(packet):
         out.extend(_rc4_crypt(packet[tail_offset:], key))
     return bytes(out)
@@ -776,8 +804,25 @@ def build_razer_color_frame(
 # ---------------------------------------------------------------------------
 
 
+def _validate_unicast_ipv4(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    try:
+        addr = ipaddress.IPv4Address(cleaned)
+    except ValueError:
+        return None
+    if addr.is_unspecified or addr.is_multicast or str(addr) == "255.255.255.255":
+        return None
+    return str(addr)
+
+
 def parse_lan_response(raw_bytes: bytes) -> tuple[str, dict[str, Any]] | None:
     """Parse an incoming UDP JSON payload from a Govee device."""
+    if not raw_bytes or len(raw_bytes) > MAX_LAN_DATAGRAM_BYTES:
+        return None
     try:
         parsed = json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -796,11 +841,11 @@ def parse_lan_response(raw_bytes: bytes) -> tuple[str, dict[str, Any]] | None:
 
 def parse_scan_response(data: dict[str, Any], sender_ip: str) -> DiscoveredDevice | None:
     """Convert `scan` response data dict into a `DiscoveredDevice`."""
-    ip = str(data.get("ip") or sender_ip)
-    device_id = str(data.get("device") or "")
-    sku = str(data.get("sku") or "")
+    ip = _validate_unicast_ipv4(data.get("ip")) or _validate_unicast_ipv4(sender_ip)
     if not ip:
         return None
+    device_id = str(data.get("device") or "")
+    sku = str(data.get("sku") or "")
     return DiscoveredDevice(
         ip=ip,
         device_id=device_id,
@@ -816,14 +861,22 @@ def parse_status_response(data: dict[str, Any]) -> GoveeDeviceStatus | None:
     """Convert `devStatus` response data dict into a `GoveeDeviceStatus`."""
     if "onOff" not in data:
         return None
-    color_raw = data.get("color") or {}
-    r = clamp(int(color_raw.get("r", 255)), 0, 255)
-    g = clamp(int(color_raw.get("g", 255)), 0, 255)
-    b = clamp(int(color_raw.get("b", 255)), 0, 255)
-    brightness = clamp(int(data.get("brightness", 100)), 0, 100)
-    kelvin = int(data.get("colorTemInKelvin", 0) or 0)
+    color_raw = data.get("color")
+    if color_raw is None:
+        color_raw = {}
+    elif not isinstance(color_raw, dict):
+        return None
+    try:
+        on_off = bool(int(data.get("onOff", 0)))
+        r = clamp(int(color_raw.get("r", 255)), 0, 255)
+        g = clamp(int(color_raw.get("g", 255)), 0, 255)
+        b = clamp(int(color_raw.get("b", 255)), 0, 255)
+        brightness = clamp(int(data.get("brightness", 100)), 0, 100)
+        kelvin = int(data.get("colorTemInKelvin", 0) or 0)
+    except (TypeError, ValueError):
+        return None
     return GoveeDeviceStatus(
-        is_on=bool(int(data.get("onOff", 0))),
+        is_on=on_off,
         brightness=brightness if brightness > 0 else 1,
         rgb=(r, g, b),
         color_temp_kelvin=kelvin,

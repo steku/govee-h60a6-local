@@ -44,8 +44,10 @@ HUBS_KEY = "hubs"
 COORDINATORS_KEY = "coordinators"
 SERVICES_REGISTERED_KEY = "services_registered"
 
+_RGB_CHANNEL = vol.All(vol.Coerce(int), vol.Range(min=0, max=255))
+
 RGB_SCHEMA = vol.All(
-    vol.ExactSequence((vol.Coerce(int), vol.Coerce(int), vol.Coerce(int))),
+    vol.ExactSequence((_RGB_CHANNEL, _RGB_CHANNEL, _RGB_CHANNEL)),
 )
 
 SERVICE_SET_SEGMENT_COLOR_SCHEMA = vol.Schema(
@@ -53,6 +55,7 @@ SERVICE_SET_SEGMENT_COLOR_SCHEMA = vol.Schema(
         vol.Optional("entry_id"): cv.string,
         vol.Required("segments"): vol.All(
             cv.ensure_list,
+            vol.Length(min=1, max=TOTAL_SEGMENT_COUNT),
             [vol.All(vol.Coerce(int), vol.Range(min=1, max=TOTAL_SEGMENT_COUNT))],
         ),
         vol.Required("rgb_color"): RGB_SCHEMA,
@@ -82,14 +85,22 @@ SERVICE_SEND_MUSIC_MODE_SCHEMA = vol.Schema(
 SERVICE_SEND_RAW_PTREAL_SCHEMA = vol.Schema(
     {
         vol.Optional("entry_id"): cv.string,
-        vol.Required("commands"): vol.All(cv.ensure_list, [cv.string]),
+        vol.Required("commands"): vol.All(
+            cv.ensure_list,
+            vol.Length(min=1, max=64),
+            [vol.All(cv.string, vol.Length(min=2, max=128))],
+        ),
     }
 )
 
 SERVICE_SET_RAZER_SEGMENTS_SCHEMA = vol.Schema(
     {
         vol.Optional("entry_id"): cv.string,
-        vol.Required("colors"): vol.All(cv.ensure_list, [RGB_SCHEMA]),
+        vol.Required("colors"): vol.All(
+            cv.ensure_list,
+            vol.Length(min=1, max=64),
+            [RGB_SCHEMA],
+        ),
         vol.Optional("gradient", default=True): cv.boolean,
     }
 )
@@ -138,6 +149,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     listen_port: int = int(merged.get(CONF_LISTEN_PORT, GOVEE_LISTEN_PORT))
 
     hub: GoveeLanHub | None = None
+    hub_started = False
     if host:
         hubs: dict[int, GoveeLanHub] = store[HUBS_KEY]
         hub = hubs.get(listen_port)
@@ -145,37 +157,46 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hub = GoveeLanHub(listen_port=listen_port)
             hubs[listen_port] = hub
         await hub.async_start()
+        hub_started = True
 
-    ble_transport = (
-        GoveeBleTransport(ble_address, hass=hass) if ble_address else None
-    )
+    try:
+        ble_transport = (
+            GoveeBleTransport(ble_address, hass=hass) if ble_address else None
+        )
 
-    client = GoveeH60A6Client(
-        host=host,
-        hub=hub,
-        ble_transport=ble_transport,
-        transport_mode=transport_mode,
-        command_delay_ms=command_delay_ms,
-    )
+        client = GoveeH60A6Client(
+            host=host,
+            hub=hub,
+            ble_transport=ble_transport,
+            transport_mode=transport_mode,
+            command_delay_ms=command_delay_ms,
+        )
 
-    scenes = await async_load_h60a6_scenes()
-    coordinator = GoveeH60A6Coordinator(
-        hass=hass,
-        entry=entry,
-        client=client,
-        poll_interval=poll_interval,
-        scenes=scenes,
-    )
+        scenes = await async_load_h60a6_scenes()
+        coordinator = GoveeH60A6Coordinator(
+            hass=hass,
+            entry=entry,
+            client=client,
+            poll_interval=poll_interval,
+            scenes=scenes,
+        )
 
-    coordinator.state.available = bool(host or ble_address)
-    coordinator.async_set_updated_data(coordinator.state)
+        coordinator.state.available = bool(host or ble_address)
+        coordinator.async_set_updated_data(coordinator.state)
 
-    store[COORDINATORS_KEY][entry.entry_id] = coordinator
+        store[COORDINATORS_KEY][entry.entry_id] = coordinator
 
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
 
-    _async_register_services(hass)
+        _async_register_services(hass)
+    except Exception:
+        store[COORDINATORS_KEY].pop(entry.entry_id, None)
+        if hub is not None and hub_started:
+            await hub.async_stop()
+            if not hub.is_running:
+                store[HUBS_KEY].pop(hub.listen_port, None)
+        raise
 
     async def _initial_refresh() -> None:
         try:
@@ -268,15 +289,21 @@ def _async_register_services(hass: HomeAssistant) -> None:
     async def handle_send_raw_ptreal(call: ServiceCall) -> None:
         coords = _resolve_coordinators(hass, call.data.get("entry_id"))
         commands = list(call.data["commands"])
-        for coord in coords:
-            await coord.async_send_raw_ptreal(commands)
+        try:
+            for coord in coords:
+                await coord.async_send_raw_ptreal(commands)
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
 
     async def handle_set_razer_segments(call: ServiceCall) -> None:
         coords = _resolve_coordinators(hass, call.data.get("entry_id"))
         colors = [(c[0], c[1], c[2]) for c in call.data["colors"]]
         gradient = bool(call.data["gradient"])
-        for coord in coords:
-            await coord.async_set_razer_segments(colors, gradient=gradient)
+        try:
+            for coord in coords:
+                await coord.async_set_razer_segments(colors, gradient=gradient)
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
 
     hass.services.async_register(
         DOMAIN,

@@ -65,9 +65,6 @@ def build_device_info(coordinator: GoveeH60A6Coordinator) -> DeviceInfo:
         manufacturer=MANUFACTURER,
         model=MODEL_NAME,
         sw_version=" / ".join(sw_parts) if sw_parts else None,
-        configuration_url=(
-            f"http://{merged[CONF_HOST]}" if merged.get(CONF_HOST) else None
-        ),
     )
 
 
@@ -109,6 +106,9 @@ class GoveeH60A6MainLight(CoordinatorEntity[GoveeH60A6Coordinator], LightEntity)
 
     def __init__(self, coordinator: GoveeH60A6Coordinator) -> None:
         super().__init__(coordinator)
+        merged = {**coordinator.entry.data, **coordinator.entry.options}
+        self._host: str | None = merged.get(CONF_HOST) or None
+        self._ble_address: str | None = merged.get(CONF_BLE_ADDRESS) or None
         self._attr_unique_id = f"{coordinator.entry.entry_id}_main"
         self._attr_device_info = build_device_info(coordinator)
 
@@ -152,11 +152,10 @@ class GoveeH60A6MainLight(CoordinatorEntity[GoveeH60A6Coordinator], LightEntity)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        merged = {**self.coordinator.entry.data, **self.coordinator.entry.options}
         return {
             "active_transport": self.coordinator.state.active_transport,
-            "host": merged.get(CONF_HOST) or None,
-            "ble_address": merged.get(CONF_BLE_ADDRESS) or None,
+            "host": self._host,
+            "ble_address": self._ble_address,
             "sku": self.coordinator.state.sku,
             "razer_active": self.coordinator.state.razer_active,
         }
