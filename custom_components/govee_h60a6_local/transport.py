@@ -349,6 +349,7 @@ class GoveeBleTransport:
         self._disconnect_timer: asyncio.TimerHandle | None = None
         self._disconnect_task: asyncio.Task[None] | None = None
         self._session_key: bytes | None = None
+        self._handshake_session_key: bytes | None = None
         self._encryption_required: bool = False
         self._handshake_future: asyncio.Future[bytes] | None = None
         self._handshake_expected_step: int | None = None
@@ -450,6 +451,7 @@ class GoveeBleTransport:
         self._stop_keepalive()
         self._client = None
         self._session_key = None
+        self._handshake_session_key = None
         if self._handshake_future is not None and not self._handshake_future.done():
             self._handshake_future.cancel()
         self._handshake_future = None
@@ -466,13 +468,17 @@ class GoveeBleTransport:
             and not self._handshake_future.done()
             and len(raw) >= 16
         ):
-            try:
-                dec = govee_ble_decrypt(raw, BLE_HANDSHAKE_PSK)
-            except Exception:
-                dec = b""
-            if len(dec) >= 2 and dec[0] == 0xE7 and dec[1] == self._handshake_expected_step:
-                self._handshake_future.set_result(dec)
-                return
+            keys_to_try = [BLE_HANDSHAKE_PSK]
+            if self._handshake_session_key is not None:
+                keys_to_try.append(self._handshake_session_key)
+            for candidate_key in keys_to_try:
+                try:
+                    dec = govee_ble_decrypt(raw, candidate_key)
+                except Exception:
+                    continue
+                if len(dec) >= 2 and dec[0] == 0xE7 and dec[1] == self._handshake_expected_step:
+                    self._handshake_future.set_result(dec)
+                    return
 
         dec: bytes | None = None
         if self._session_key is not None and raw:
@@ -530,12 +536,13 @@ class GoveeBleTransport:
                 return
 
             fut2: asyncio.Future[bytes] = loop.create_future()
+            self._handshake_session_key = session_key
             self._handshake_expected_step = 0x02
             self._handshake_future = fut2
             tx2 = govee_ble_encrypt(build_ble_handshake_packet(0x02), BLE_HANDSHAKE_PSK)
             await client.write_gatt_char(BLE_WRITE_CHAR_UUID, tx2, response=False)
             try:
-                await asyncio.wait_for(fut2, timeout=1.0)
+                await asyncio.wait_for(fut2, timeout=0.25)
             except (TimeoutError, asyncio.TimeoutError):
                 pass
 
@@ -545,6 +552,7 @@ class GoveeBleTransport:
         finally:
             self._handshake_future = None
             self._handshake_expected_step = None
+            self._handshake_session_key = None
 
     def _stop_keepalive(self) -> None:
         if self._keepalive_task is not None and not self._keepalive_task.done():
@@ -723,6 +731,7 @@ class GoveeBleTransport:
         client = self._client
         self._client = None
         self._session_key = None
+        self._handshake_session_key = None
         if self._handshake_future is not None and not self._handshake_future.done():
             self._handshake_future.cancel()
         self._handshake_future = None

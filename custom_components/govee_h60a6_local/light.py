@@ -154,6 +154,7 @@ class GoveeH60A6MainLight(CoordinatorEntity[GoveeH60A6Coordinator], LightEntity)
     def extra_state_attributes(self) -> dict[str, Any]:
         return {
             "active_transport": self.coordinator.state.active_transport,
+            "wifi_enabled": self.coordinator.client.wifi_enabled,
             "host": self._host,
             "ble_address": self._ble_address,
             "sku": self.coordinator.state.sku,

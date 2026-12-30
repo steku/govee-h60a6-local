@@ -53,6 +53,7 @@
         "title": "Govee H60A6 Local Options",
         "description": "Adjust network/Bluetooth fallback settings, polling cadence, and segment exposure.",
         "data": {
+          "enable_wifi": "Enable Wi-Fi LAN control (turn off to test Bluetooth LE only)",
           "host": "Wi-Fi IP Address",
           "ble_address": "Bluetooth MAC Address (optional fallback)",
           "transport_mode": "Transport Preference",

@@ -20,6 +20,7 @@ from .const import (
     CONF_COMMAND_DELAY_MS,
     CONF_DEVICE_ID,
     CONF_ENABLE_SEGMENTS,
+    CONF_ENABLE_WIFI,
     CONF_HOST,
     CONF_LISTEN_PORT,
     CONF_POLL_INTERVAL,
@@ -380,6 +381,21 @@ class GoveeH60A6ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return GoveeH60A6OptionsFlow()
 
 
+def _resolve_options_transport(
+    enable_wifi: bool, selected_mode: str, previous_mode: str
+) -> tuple[bool, str]:
+    """Reconcile the Enable Wi-Fi toggle with the transport mode dropdown."""
+    if not enable_wifi:
+        return False, TRANSPORT_BLE_ONLY
+    if selected_mode == TRANSPORT_BLE_ONLY:
+        if previous_mode == TRANSPORT_BLE_ONLY:
+            # User toggled Wi-Fi back on without changing the dropdown
+            return True, TRANSPORT_WIFI_PREFERRED
+        # User explicitly picked BLE-only in the dropdown
+        return False, TRANSPORT_BLE_ONLY
+    return True, selected_mode
+
+
 class GoveeH60A6OptionsFlow(config_entries.OptionsFlow):
     """Allow changing IP, BLE MAC, transport preference, polling, and segment entities."""
 
@@ -388,29 +404,41 @@ class GoveeH60A6OptionsFlow(config_entries.OptionsFlow):
     ) -> FlowResult:
         errors: dict[str, str] = {}
         current = {**self.config_entry.data, **self.config_entry.options}
+        prev_mode = current.get(CONF_TRANSPORT_MODE, TRANSPORT_WIFI_PREFERRED)
+        prev_enable_wifi = bool(
+            current.get(CONF_ENABLE_WIFI, prev_mode != TRANSPORT_BLE_ONLY)
+        )
 
         if user_input is not None:
             host = (user_input.get(CONF_HOST) or "").strip()
             ble_address = _normalize_mac(user_input.get(CONF_BLE_ADDRESS))
-            transport_mode = user_input.get(CONF_TRANSPORT_MODE, TRANSPORT_WIFI_PREFERRED)
-            errors = _validate_connection_fields(host, ble_address, transport_mode)
+            selected_mode = user_input.get(CONF_TRANSPORT_MODE, prev_mode)
+            enable_wifi, effective_mode = _resolve_options_transport(
+                bool(user_input.get(CONF_ENABLE_WIFI, True)),
+                selected_mode,
+                prev_mode,
+            )
+            errors = _validate_connection_fields(host, ble_address, effective_mode)
             if not errors:
                 cleaned = {
                     **user_input,
+                    CONF_ENABLE_WIFI: enable_wifi,
                     CONF_HOST: host,
                     CONF_BLE_ADDRESS: ble_address,
+                    CONF_TRANSPORT_MODE: effective_mode,
                 }
                 return self.async_create_entry(title="", data=cleaned)
 
         schema = vol.Schema(
             {
+                vol.Optional(CONF_ENABLE_WIFI, default=prev_enable_wifi): bool,
                 vol.Optional(CONF_HOST, default=current.get(CONF_HOST, "")): str,
                 vol.Optional(
                     CONF_BLE_ADDRESS, default=current.get(CONF_BLE_ADDRESS, "")
                 ): str,
                 vol.Required(
                     CONF_TRANSPORT_MODE,
-                    default=current.get(CONF_TRANSPORT_MODE, TRANSPORT_WIFI_PREFERRED),
+                    default=prev_mode,
                 ): vol.In(TRANSPORT_MODES),
                 vol.Required(
                     CONF_POLL_INTERVAL,

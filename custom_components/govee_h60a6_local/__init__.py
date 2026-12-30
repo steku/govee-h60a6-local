@@ -16,6 +16,7 @@ from homeassistant.helpers import config_validation as cv
 from .const import (
     CONF_BLE_ADDRESS,
     CONF_COMMAND_DELAY_MS,
+    CONF_ENABLE_WIFI,
     CONF_HOST,
     CONF_LISTEN_PORT,
     CONF_POLL_INTERVAL,
@@ -30,6 +31,7 @@ from .const import (
     SERVICE_SET_RAZER_SEGMENTS,
     SERVICE_SET_SEGMENT_COLOR,
     TOTAL_SEGMENT_COUNT,
+    TRANSPORT_BLE_ONLY,
     TRANSPORT_WIFI_PREFERRED,
 )
 from .coordinator import GoveeH60A6Coordinator
@@ -142,6 +144,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     host: str | None = merged.get(CONF_HOST) or None
     ble_address: str | None = merged.get(CONF_BLE_ADDRESS) or None
     transport_mode: str = merged.get(CONF_TRANSPORT_MODE, TRANSPORT_WIFI_PREFERRED)
+    enable_wifi: bool = bool(
+        merged.get(CONF_ENABLE_WIFI, transport_mode != TRANSPORT_BLE_ONLY)
+    )
+    if not enable_wifi:
+        transport_mode = TRANSPORT_BLE_ONLY
+    wifi_active = bool(host and transport_mode != TRANSPORT_BLE_ONLY)
     poll_interval: int = int(merged.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL))
     command_delay_ms: int = int(
         merged.get(CONF_COMMAND_DELAY_MS, DEFAULT_COMMAND_DELAY_MS)
@@ -150,7 +158,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     hub: GoveeLanHub | None = None
     hub_started = False
-    if host:
+    if wifi_active:
         hubs: dict[int, GoveeLanHub] = store[HUBS_KEY]
         hub = hubs.get(listen_port)
         if hub is None:
@@ -165,7 +173,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
 
         client = GoveeH60A6Client(
-            host=host,
+            host=host if wifi_active else None,
             hub=hub,
             ble_transport=ble_transport,
             transport_mode=transport_mode,
@@ -181,7 +189,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             scenes=scenes,
         )
 
-        coordinator.state.available = bool(host or ble_address)
+        coordinator.state.available = bool(wifi_active or ble_address)
         coordinator.async_set_updated_data(coordinator.state)
 
         store[COORDINATORS_KEY][entry.entry_id] = coordinator

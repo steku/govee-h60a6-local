@@ -1779,6 +1779,124 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         finally:
             self.hub.async_query_status = orig_query  # type: ignore[method-assign]
 
+    async def test_enable_wifi_option_and_fast_e702_handshake(self) -> None:
+        import time
+
+        from homeassistant.config_entries import ConfigEntry
+        from homeassistant.core import HomeAssistant
+
+        from custom_components.govee_h60a6_local import (
+            COORDINATORS_KEY,
+            HUBS_KEY,
+            async_setup_entry,
+        )
+        from custom_components.govee_h60a6_local.config_flow import (
+            _resolve_options_transport,
+        )
+        from custom_components.govee_h60a6_local.const import (
+            BLE_HANDSHAKE_PSK,
+            CONF_BLE_ADDRESS,
+            CONF_ENABLE_WIFI,
+            CONF_HOST,
+            CONF_TRANSPORT_MODE,
+            DOMAIN,
+            TRANSPORT_BLE_ONLY,
+            TRANSPORT_WIFI_ONLY,
+            TRANSPORT_WIFI_PREFERRED,
+        )
+        from custom_components.govee_h60a6_local.light import GoveeH60A6MainLight
+        from custom_components.govee_h60a6_local.protocol import (
+            build_ble_packet,
+            govee_ble_encrypt,
+        )
+        from custom_components.govee_h60a6_local.transport import GoveeBleTransport
+
+        # 1. Option reconciliation between enable_wifi toggle and transport dropdown
+        self.assertEqual(
+            _resolve_options_transport(False, TRANSPORT_WIFI_PREFERRED, TRANSPORT_WIFI_PREFERRED),
+            (False, TRANSPORT_BLE_ONLY),
+        )
+        self.assertEqual(
+            _resolve_options_transport(True, TRANSPORT_BLE_ONLY, TRANSPORT_BLE_ONLY),
+            (True, TRANSPORT_WIFI_PREFERRED),
+        )
+        self.assertEqual(
+            _resolve_options_transport(True, TRANSPORT_BLE_ONLY, TRANSPORT_WIFI_PREFERRED),
+            (False, TRANSPORT_BLE_ONLY),
+        )
+        self.assertEqual(
+            _resolve_options_transport(True, TRANSPORT_WIFI_ONLY, TRANSPORT_BLE_ONLY),
+            (True, TRANSPORT_WIFI_ONLY),
+        )
+
+        # 2. async_setup_entry with CONF_ENABLE_WIFI=False skips UDP hub even with host saved
+        hass = HomeAssistant()
+        hass.config_entries = types.SimpleNamespace(
+            async_forward_entry_setups=lambda *_a, **_kw: asyncio.sleep(0),
+            async_reload=lambda *_a, **_kw: asyncio.sleep(0),
+        )
+        hass.services = types.SimpleNamespace(
+            async_register=lambda *_a, **_kw: None,
+            async_remove=lambda *_a, **_kw: None,
+        )
+        entry = ConfigEntry(
+            entry_id="ble_only_opt_test",
+            data={
+                CONF_HOST: "192.0.2.10",
+                CONF_BLE_ADDRESS: "AA:BB:CC:DD:EE:FF",
+                CONF_TRANSPORT_MODE: TRANSPORT_WIFI_PREFERRED,
+            },
+            options={CONF_ENABLE_WIFI: False},
+        )
+        entry.async_on_unload = lambda _cb: None  # type: ignore[attr-defined]
+        entry.add_update_listener = lambda _cb: (lambda: None)  # type: ignore[attr-defined]
+
+        ok = await async_setup_entry(hass, entry)
+        self.assertTrue(ok)
+        self.assertEqual(hass.data[DOMAIN][HUBS_KEY], {})
+        coord = hass.data[DOMAIN][COORDINATORS_KEY][entry.entry_id]
+        self.assertFalse(coord.client.wifi_enabled)
+        self.assertTrue(coord.client.ble_enabled)
+        self.assertIsNone(coord.client.host)
+        main_light = GoveeH60A6MainLight(coord)
+        self.assertFalse(main_light.extra_state_attributes["wifi_enabled"])
+        await coord.async_shutdown_tasks()
+
+        # 3. E702 handshake finishes fast (< 0.4s without reply, < 0.1s when encrypted under session_key)
+        session_key = bytes(range(1, 17))
+        for reply_with_session_key in (True, False):
+            ble = GoveeBleTransport("AA:BB:CC:DD:EE:FF", idle_timeout=0)
+
+            class HandshakeBleClient(FakeBleClient):
+                async def write_gatt_char(
+                    self, uuid: str, data: bytes, response: bool = False
+                ) -> None:
+                    self.written.append((uuid, bytes(data)))
+                    if len(self.written) == 1:
+                        e701 = build_ble_packet([0xE7, 0x01, *session_key])
+                        enc = govee_ble_encrypt(e701, BLE_HANDSHAKE_PSK)
+                        asyncio.get_running_loop().call_soon(
+                            ble._on_notify, uuid, bytearray(enc)
+                        )
+                    elif len(self.written) == 2 and reply_with_session_key:
+                        e702 = build_ble_packet([0xE7, 0x02])
+                        enc = govee_ble_encrypt(e702, session_key)
+                        asyncio.get_running_loop().call_soon(
+                            ble._on_notify, uuid, bytearray(enc)
+                        )
+
+            c = HandshakeBleClient()
+            await c.connect()
+            t0 = time.monotonic()
+            await ble._async_handshake(c)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(ble._session_key, session_key)
+            self.assertIsNone(ble._handshake_session_key)
+            if reply_with_session_key:
+                self.assertLess(elapsed, 0.1)
+            else:
+                self.assertLess(elapsed, 0.4)
+
 
 if __name__ == "__main__":
     unittest.main()
