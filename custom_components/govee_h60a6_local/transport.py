@@ -911,7 +911,10 @@ class GoveeH60A6Client:
             and self._consecutive_wifi_failures >= 2
             and time.monotonic() < self._next_status_probe_ts
         ):
-            self.active_transport = "wifi_send_only"
+            if self.ble_enabled:
+                self.active_transport = "ble"
+            else:
+                self.active_transport = "wifi_send_only"
             return None
 
         try:
@@ -927,6 +930,34 @@ class GoveeH60A6Client:
             return status
         except Exception as err:
             self._consecutive_wifi_failures += 1
+            if self.ble_enabled:
+                if self._consecutive_wifi_failures >= 2:
+                    self._wifi_healthy = False
+                    self.active_transport = "ble"
+                    if not self._ever_received_status:
+                        self._next_status_probe_ts = (
+                            time.monotonic() + self._send_only_backoff_s
+                        )
+                        if not self._logged_no_status_hint:
+                            self._logged_no_status_hint = True
+                            _LOGGER.warning(
+                                "No UDP %d devStatus replies received from Govee H60A6 (%s); "
+                                "switching Main Light to BLE fallback while reachable "
+                                "(for cross-subnet/VLAN Wi-Fi control, allow UDP %d HA->light "
+                                "and UDP %d light->HA).",
+                                self.hub.listen_port,
+                                self.host,
+                                self.hub.command_port,
+                                self.hub.listen_port,
+                            )
+                _LOGGER.debug(
+                    "Wi-Fi devStatus failed for %s (%s, failures=%d); BLE fallback ready",
+                    self.host,
+                    err,
+                    self._consecutive_wifi_failures,
+                )
+                return None
+
             if not self._ever_received_status:
                 if self._consecutive_wifi_failures >= 2:
                     self.active_transport = "wifi_send_only"
@@ -937,25 +968,17 @@ class GoveeH60A6Client:
                         self._logged_no_status_hint = True
                         _LOGGER.warning(
                             "No UDP %d devStatus replies received from Govee H60A6 (%s); "
-                            "continuing in wifi_send_only mode without forcing Wi-Fi commands "
-                            "onto BLE (check Docker host networking / firewall for UDP %d).",
+                            "continuing in wifi_send_only mode (for cross-subnet/VLAN "
+                            "or Docker setups, allow UDP %d HA->light and UDP %d light->HA).",
                             self.hub.listen_port,
                             self.host,
+                            self.hub.command_port,
                             self.hub.listen_port,
                         )
                 return None
+
             if self._consecutive_wifi_failures >= 2:
                 self._wifi_healthy = False
-            if self.ble_enabled:
-                if not self._wifi_healthy:
-                    self.active_transport = "ble"
-                _LOGGER.debug(
-                    "Wi-Fi devStatus failed for %s (%s, failures=%d); BLE fallback ready",
-                    self.host,
-                    err,
-                    self._consecutive_wifi_failures,
-                )
-                return None
             self.active_transport = "offline"
             raise GoveeTransportError(
                 f"Failed to query devStatus from {self.host}: {err}"

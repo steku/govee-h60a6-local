@@ -1452,7 +1452,7 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
             GoveeTransportError,
         )
 
-        # 1. Never-received devStatus (e.g. Docker bridge) stays wifi_send_only without stalling on BLE
+        # 1a. Cross-subnet/blocked UDP 4002/4003 with reachable BLE falls back Main Light to BLE
         self.mock_device.drop_packets = True
         ble_client_rec = FakeBleClient()
         ble_tx = GoveeBleTransport(
@@ -1460,7 +1460,7 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
             idle_timeout=0,
             client_factory=lambda: ble_client_rec,
         )
-        docker_client = GoveeH60A6Client(
+        cross_subnet_client = GoveeH60A6Client(
             host="127.0.0.1",
             hub=self.hub,
             ble_transport=ble_tx,
@@ -1468,12 +1468,50 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
             command_delay_ms=0,
             lan_timeout=0.15,
         )
-        self.assertIsNone(await docker_client.async_get_status())
-        self.assertIsNone(await docker_client.async_get_status())
-        self.assertEqual(docker_client.active_transport, "wifi_send_only")
-        self.assertTrue(docker_client._wifi_healthy)
-        self.assertEqual(await docker_client.async_turn(True), "wifi")
-        self.assertEqual(ble_client_rec.written, [])
+        self.assertIsNone(await cross_subnet_client.async_get_status())
+        self.assertIsNone(await cross_subnet_client.async_get_status())
+        self.assertEqual(cross_subnet_client.active_transport, "ble")
+        self.assertFalse(cross_subnet_client._wifi_healthy)
+        self.assertEqual(await cross_subnet_client.async_turn(True), "ble")
+        self.assertEqual(len(ble_client_rec.written), 1)
+        self.assertEqual(ble_client_rec.written[0][1][:3], bytes([0x33, 0x01, 0x01]))
+
+        # 1b. When BLE is NOT reachable, _dispatch skips BLE in 0ms and tries Wi-Fi directly
+        ble_unreach_client = FakeBleClient()
+        ble_unreach = GoveeBleTransport(
+            "AA:BB:CC:DD:EE:FF",
+            hass=HomeAssistant(),
+            idle_timeout=0,
+            client_factory=lambda: ble_unreach_client,
+        )
+        unreach_client = GoveeH60A6Client(
+            host="127.0.0.1",
+            hub=self.hub,
+            ble_transport=ble_unreach,
+            transport_mode=TRANSPORT_WIFI_PREFERRED,
+            command_delay_ms=0,
+            lan_timeout=0.15,
+        )
+        unreach_client._wifi_healthy = False
+        self.assertFalse(ble_unreach.is_reachable)
+        self.assertEqual(await unreach_client.async_turn(True), "wifi")
+        self.assertEqual(ble_unreach_client.written, [])
+
+        # 1c. With no BLE configured, never-received devStatus stays wifi_send_only + 5-min backoff
+        no_ble_client = GoveeH60A6Client(
+            host="127.0.0.1",
+            hub=self.hub,
+            ble_transport=None,
+            transport_mode=TRANSPORT_WIFI_PREFERRED,
+            command_delay_ms=0,
+            lan_timeout=0.15,
+        )
+        self.assertIsNone(await no_ble_client.async_get_status())
+        self.assertIsNone(await no_ble_client.async_get_status())
+        self.assertEqual(no_ble_client.active_transport, "wifi_send_only")
+        self.assertTrue(no_ble_client._wifi_healthy)
+        self.assertGreater(no_ble_client._next_status_probe_ts, time.monotonic())
+        self.assertEqual(await no_ble_client.async_turn(True), "wifi")
         self.mock_device.drop_packets = False
 
         # 2. Fresh-connect failure fails in 1 attempt (no double-retry), post-connect write still retries once
