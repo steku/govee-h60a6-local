@@ -1423,6 +1423,324 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(sent)
         self.assertEqual(pace_client._last_wifi_cmd_ts, sentinel_ts)
 
+    async def test_docker_no_devstatus_ble_backoff_and_area_turn_off(self) -> None:
+        import time
+
+        from homeassistant.config_entries import ConfigEntry
+        from homeassistant.core import HomeAssistant
+
+        from custom_components.govee_h60a6_local.const import (
+            CONF_BLE_ADDRESS,
+            CONF_HOST,
+            CONF_TRANSPORT_MODE,
+            TRANSPORT_WIFI_PREFERRED,
+        )
+        from custom_components.govee_h60a6_local.coordinator import (
+            GoveeH60A6Coordinator,
+        )
+        from custom_components.govee_h60a6_local.light import (
+            GoveeH60A6MainLight,
+            GoveeH60A6RingLight,
+            GoveeH60A6SegmentLight,
+        )
+        from custom_components.govee_h60a6_local.protocol import (
+            build_ble_power_packet,
+        )
+        from custom_components.govee_h60a6_local.transport import (
+            GoveeBleTransport,
+            GoveeH60A6Client,
+            GoveeTransportError,
+        )
+
+        # 1. Never-received devStatus (e.g. Docker bridge) stays wifi_send_only without stalling on BLE
+        self.mock_device.drop_packets = True
+        ble_client_rec = FakeBleClient()
+        ble_tx = GoveeBleTransport(
+            "AA:BB:CC:DD:EE:FF",
+            idle_timeout=0,
+            client_factory=lambda: ble_client_rec,
+        )
+        docker_client = GoveeH60A6Client(
+            host="127.0.0.1",
+            hub=self.hub,
+            ble_transport=ble_tx,
+            transport_mode=TRANSPORT_WIFI_PREFERRED,
+            command_delay_ms=0,
+            lan_timeout=0.15,
+        )
+        self.assertIsNone(await docker_client.async_get_status())
+        self.assertIsNone(await docker_client.async_get_status())
+        self.assertEqual(docker_client.active_transport, "wifi_send_only")
+        self.assertTrue(docker_client._wifi_healthy)
+        self.assertEqual(await docker_client.async_turn(True), "wifi")
+        self.assertEqual(ble_client_rec.written, [])
+        self.mock_device.drop_packets = False
+
+        # 2. Fresh-connect failure fails in 1 attempt (no double-retry), post-connect write still retries once
+        connect_calls = 0
+
+        class FailConnectBleClient(FakeBleClient):
+            async def connect(self) -> None:
+                nonlocal connect_calls
+                connect_calls += 1
+                raise RuntimeError("device not reachable")
+
+        ble_fail_conn = GoveeBleTransport(
+            "AA:BB:CC:DD:EE:FF",
+            idle_timeout=0,
+            client_factory=lambda: FailConnectBleClient(),
+        )
+        with self.assertRaises(GoveeTransportError):
+            await ble_fail_conn.async_send_packets([build_ble_power_packet(True)])
+        self.assertEqual(connect_calls, 1)
+
+        write_attempts = 0
+        written_retry: list[bytes] = []
+
+        class FailWriteOnceBleClient(FakeBleClient):
+            async def write_gatt_char(
+                self, uuid: str, data: bytes, response: bool = False
+            ) -> None:
+                nonlocal write_attempts
+                write_attempts += 1
+                if write_attempts == 1:
+                    raise RuntimeError("stale handle")
+                written_retry.append(bytes(data))
+
+        ble_retry_write = GoveeBleTransport(
+            "AA:BB:CC:DD:EE:FF",
+            idle_timeout=0,
+            client_factory=lambda: FailWriteOnceBleClient(),
+        )
+        pkt = build_ble_power_packet(True)
+        await ble_retry_write.async_send_packets([pkt])
+        self.assertEqual(write_attempts, 2)
+        self.assertEqual(written_retry, [pkt])
+
+        # 3. establish_connection passes max_attempts=3 and callable ble_device_callback
+        captured_kwargs: dict[str, Any] = {}
+        orig_bt = sys.modules.get("homeassistant.components.bluetooth")
+        orig_brc = sys.modules.get("bleak_retry_connector")
+        fake_bt = types.ModuleType("homeassistant.components.bluetooth")
+        fake_brc = types.ModuleType("bleak_retry_connector")
+        fake_dev = types.SimpleNamespace(name="GVH60A6TEST", address="AA:BB:CC:DD:EE:FF")
+        fake_bt.async_ble_device_from_address = lambda _h, _a, connectable=True: fake_dev  # type: ignore[attr-defined]
+        sys.modules["homeassistant.components"].bluetooth = fake_bt  # type: ignore[attr-defined]
+
+        async def _fake_establish_connection(*args: Any, **kwargs: Any) -> FakeBleClient:
+            captured_kwargs.update(kwargs)
+            c = FakeBleClient()
+            await c.connect()
+            return c
+
+        fake_brc.BleakClientWithServiceCache = object  # type: ignore[attr-defined]
+        fake_brc.establish_connection = _fake_establish_connection  # type: ignore[attr-defined]
+        sys.modules["homeassistant.components.bluetooth"] = fake_bt
+        sys.modules["bleak_retry_connector"] = fake_brc
+        try:
+            ble_ha = GoveeBleTransport("AA:BB:CC:DD:EE:FF", hass=HomeAssistant(), idle_timeout=0)
+            self.assertTrue(ble_ha.is_reachable)
+            await ble_ha._ensure_connected()
+            self.assertEqual(captured_kwargs.get("max_attempts"), 3)
+            self.assertTrue(callable(captured_kwargs.get("ble_device_callback")))
+            self.assertIs(captured_kwargs["ble_device_callback"](), fake_dev)
+        finally:
+            if orig_bt is None:
+                sys.modules.pop("homeassistant.components.bluetooth", None)
+                if hasattr(sys.modules["homeassistant.components"], "bluetooth"):
+                    delattr(sys.modules["homeassistant.components"], "bluetooth")
+            else:
+                sys.modules["homeassistant.components.bluetooth"] = orig_bt
+                sys.modules["homeassistant.components"].bluetooth = orig_bt  # type: ignore[attr-defined]
+            if orig_brc is None:
+                sys.modules.pop("bleak_retry_connector", None)
+            else:
+                sys.modules["bleak_retry_connector"] = orig_brc
+
+        # 4. Area turn_off skips BLE segment/ring turn-offs and preserves remembered segment flags
+        area_ble_client = FakeBleClient()
+        area_ble = GoveeBleTransport(
+            "AA:BB:CC:DD:EE:FF",
+            idle_timeout=0,
+            client_factory=lambda: area_ble_client,
+        )
+        area_client = GoveeH60A6Client(
+            host="127.0.0.1",
+            hub=self.hub,
+            ble_transport=area_ble,
+            transport_mode=TRANSPORT_WIFI_PREFERRED,
+            command_delay_ms=0,
+        )
+        entry = ConfigEntry(
+            entry_id="area_turn_off_test",
+            data={
+                CONF_HOST: "127.0.0.1",
+                CONF_BLE_ADDRESS: "AA:BB:CC:DD:EE:FF",
+                CONF_TRANSPORT_MODE: TRANSPORT_WIFI_PREFERRED,
+            },
+        )
+        coord = GoveeH60A6Coordinator(
+            hass=HomeAssistant(), entry=entry, client=area_client
+        )
+        coord.state.is_on = True
+        coord.state.ring.is_on = True
+        coord.state.segments[0].is_on = True
+        main_light = GoveeH60A6MainLight(coord)
+        ring_light = GoveeH60A6RingLight(coord)
+        seg_light = GoveeH60A6SegmentLight(coord, 1)
+
+        await main_light.async_turn_off()
+        await ring_light.async_turn_off()
+        await seg_light.async_turn_off()
+        self.assertEqual(area_ble_client.written, [])
+        self.assertTrue(coord.state.ring.is_on)
+        self.assertTrue(coord.state.segments[0].is_on)
+
+        # Outside the 2s area turn-off window, turning off while main is OFF updates local state without BLE
+        coord._last_main_turn_off_ts = time.monotonic() - 10.0
+        await seg_light.async_turn_off()
+        await ring_light.async_turn_off()
+        self.assertEqual(area_ble_client.written, [])
+        self.assertFalse(coord.state.segments[0].is_on)
+        self.assertFalse(coord.state.ring.is_on)
+
+    async def test_segment_bitmask_batching_and_send_only_backoff(self) -> None:
+        import time
+
+        from homeassistant.config_entries import ConfigEntry
+        from homeassistant.core import HomeAssistant
+
+        from custom_components.govee_h60a6_local.const import (
+            CONF_BLE_ADDRESS,
+            CONF_TRANSPORT_MODE,
+            TRANSPORT_BLE_ONLY,
+            TRANSPORT_WIFI_PREFERRED,
+        )
+        from custom_components.govee_h60a6_local.coordinator import (
+            GoveeH60A6Coordinator,
+        )
+        from custom_components.govee_h60a6_local.light import GoveeH60A6SegmentLight
+        from custom_components.govee_h60a6_local.transport import (
+            GoveeBleTransport,
+            GoveeH60A6Client,
+            GoveeTransportError,
+        )
+
+        # 1. Simultaneous segment turn-offs coalesce into 1 BLE packet with mask 0x0007
+        rec = FakeBleClient()
+        ble_tx = GoveeBleTransport(
+            "AA:BB:CC:DD:EE:FF",
+            idle_timeout=0,
+            client_factory=lambda: rec,
+        )
+        ble_client = GoveeH60A6Client(
+            host=None,
+            hub=None,
+            ble_transport=ble_tx,
+            transport_mode=TRANSPORT_BLE_ONLY,
+        )
+        entry = ConfigEntry(
+            entry_id="batch_test",
+            data={
+                CONF_BLE_ADDRESS: "AA:BB:CC:DD:EE:FF",
+                CONF_TRANSPORT_MODE: TRANSPORT_BLE_ONLY,
+            },
+        )
+        coord = GoveeH60A6Coordinator(
+            hass=HomeAssistant(), entry=entry, client=ble_client
+        )
+        coord.state.is_on = True
+        for seg in coord.state.segments:
+            seg.is_on = True
+
+        s1 = GoveeH60A6SegmentLight(coord, 1)
+        s2 = GoveeH60A6SegmentLight(coord, 2)
+        s3 = GoveeH60A6SegmentLight(coord, 3)
+        s4 = GoveeH60A6SegmentLight(coord, 4)
+
+        await asyncio.gather(s1.async_turn_off(), s2.async_turn_off(), s3.async_turn_off())
+        self.assertEqual(len(rec.written), 1)
+        off_pkt = rec.written[0][1]
+        self.assertEqual(off_pkt[:7], bytes([0x33, 0x05, 0x15, 0x01, 0, 0, 0]))
+        self.assertEqual(off_pkt[12:14], (0x0007).to_bytes(2, "little"))
+
+        # 2. Simultaneous segment color updates coalesce into 1 BLE packet with mask 0x0009
+        rec.written.clear()
+        await asyncio.gather(
+            s1.async_turn_on(rgb_color=(10, 20, 30)),
+            s4.async_turn_on(rgb_color=(10, 20, 30)),
+        )
+        self.assertEqual(len(rec.written), 1)
+        color_pkt = rec.written[0][1]
+        self.assertEqual(color_pkt[:7], bytes([0x33, 0x05, 0x15, 0x01, 10, 20, 30]))
+        self.assertEqual(color_pkt[12:14], (0x0009).to_bytes(2, "little"))
+
+        # 3. Errors from a batched BLE write propagate to every caller in the batch
+        class AlwaysFailBle(FakeBleClient):
+            async def connect(self) -> None:
+                raise RuntimeError("proxy unavailable")
+
+        fail_ble = GoveeBleTransport(
+            "AA:BB:CC:DD:EE:FF",
+            idle_timeout=0,
+            client_factory=lambda: AlwaysFailBle(),
+        )
+        coord_fail = GoveeH60A6Coordinator(
+            hass=HomeAssistant(),
+            entry=entry,
+            client=GoveeH60A6Client(
+                host=None,
+                hub=None,
+                ble_transport=fail_ble,
+                transport_mode=TRANSPORT_BLE_ONLY,
+            ),
+        )
+        coord_fail.state.is_on = True
+        results = await asyncio.gather(
+            coord_fail.async_set_segments([1], is_on=False),
+            coord_fail.async_set_segments([2], is_on=False),
+            return_exceptions=True,
+        )
+        self.assertTrue(all(isinstance(r, GoveeTransportError) for r in results))
+
+        # 4. wifi_send_only backs off devStatus probes and recovers once window expires
+        self.mock_device.drop_packets = True
+        self.mock_device.received_commands.clear()
+        backoff_client = GoveeH60A6Client(
+            host="127.0.0.1",
+            hub=self.hub,
+            transport_mode=TRANSPORT_WIFI_PREFERRED,
+            command_delay_ms=0,
+            lan_timeout=0.15,
+        )
+        self.assertIsNone(await backoff_client.async_get_status())
+        self.assertIsNone(await backoff_client.async_get_status())
+        self.assertEqual(backoff_client.active_transport, "wifi_send_only")
+
+        # 3rd immediate call must skip UDP send entirely
+        orig_query = self.hub.async_query_status
+        query_count = 0
+
+        async def _counting_query(*args: Any, **kwargs: Any) -> Any:
+            nonlocal query_count
+            query_count += 1
+            return await orig_query(*args, **kwargs)
+
+        self.hub.async_query_status = _counting_query  # type: ignore[method-assign]
+        try:
+            self.assertIsNone(await backoff_client.async_get_status())
+            self.assertEqual(query_count, 0)
+
+            # Once backoff expires and replies resume, active_transport recovers to wifi
+            backoff_client._next_status_probe_ts = time.monotonic() - 1.0
+            self.mock_device.drop_packets = False
+            status = await backoff_client.async_get_status()
+            self.assertIsNotNone(status)
+            self.assertEqual(query_count, 1)
+            self.assertEqual(backoff_client.active_transport, "wifi")
+        finally:
+            self.hub.async_query_status = orig_query  # type: ignore[method-assign]
+
 
 if __name__ == "__main__":
     unittest.main()

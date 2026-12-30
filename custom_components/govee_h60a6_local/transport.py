@@ -36,6 +36,7 @@ from .const import (
     TRANSPORT_BLE_ONLY,
     TRANSPORT_WIFI_ONLY,
     TRANSPORT_WIFI_PREFERRED,
+    WIFI_SEND_ONLY_RETRY_INTERVAL,
 )
 from .protocol import (
     MAX_LAN_DATAGRAM_BYTES,
@@ -359,6 +360,23 @@ class GoveeBleTransport:
     def is_connected(self) -> bool:
         return bool(self._client is not None and getattr(self._client, "is_connected", False))
 
+    @property
+    def is_reachable(self) -> bool:
+        """Return True if connected, standalone CLI, or currently seen by HA Bluetooth."""
+        if self.is_connected or self._hass is None:
+            return True
+        try:
+            from homeassistant.components import bluetooth
+
+            return (
+                bluetooth.async_ble_device_from_address(
+                    self._hass, self.address, connectable=True
+                )
+                is not None
+            )
+        except Exception:
+            return False
+
     async def _ensure_connected(self) -> Any:
         self._cancel_idle_disconnect()
         if self.is_connected:
@@ -395,6 +413,10 @@ class GoveeBleTransport:
                 ble_device,
                 ble_device.name or self.address,
                 disconnected_callback=self._on_disconnected,
+                max_attempts=3,
+                ble_device_callback=lambda: bluetooth.async_ble_device_from_address(
+                    self._hass, self.address, connectable=True
+                ),
             )
         else:
             from bleak import BleakClient
@@ -601,8 +623,11 @@ class GoveeBleTransport:
         async with self._lock:
             last_err: Exception | None = None
             for attempt in range(2):
+                was_connected = self.is_connected
+                connected_this_attempt = False
                 try:
                     client = await self._ensure_connected()
+                    connected_this_attempt = True
                     for idx, packet in enumerate(packets):
                         wire_packet = (
                             govee_ble_encrypt(packet, self._session_key)
@@ -626,13 +651,14 @@ class GoveeBleTransport:
                 except Exception as err:
                     last_err = err
                     await self._disconnect_unlocked()
-                    if attempt == 0:
+                    if attempt == 0 and (was_connected or connected_this_attempt):
                         _LOGGER.debug(
                             "BLE write to %s failed (%s); reconnecting and retrying once",
                             self.address,
                             err,
                         )
                         continue
+                    break
             raise GoveeTransportError(
                 f"BLE write to {self.address} failed: {last_err}"
             ) from last_err
@@ -646,8 +672,11 @@ class GoveeBleTransport:
         async with self._lock:
             last_err: Exception | None = None
             for attempt in range(2):
+                was_connected = self.is_connected
+                connected_this_attempt = False
                 try:
                     client = await self._ensure_connected()
+                    connected_this_attempt = True
                     loop = asyncio.get_running_loop()
                     self._ac_frames = []
                     fut: asyncio.Future[list[bytes]] = loop.create_future()
@@ -668,13 +697,14 @@ class GoveeBleTransport:
                 except Exception as err:
                     last_err = err
                     await self._disconnect_unlocked()
-                    if attempt == 0:
+                    if attempt == 0 and (was_connected or connected_this_attempt):
                         _LOGGER.debug(
                             "BLE status query to %s failed (%s); reconnecting and retrying once",
                             self.address,
                             err,
                         )
                         continue
+                    break
                 finally:
                     self._ac_done = None
                     self._ac_frames = []
@@ -740,6 +770,11 @@ class GoveeH60A6Client:
         self._last_wifi_cmd_ts = 0.0
         self._wifi_healthy = bool(self.host)
         self._consecutive_wifi_failures = 0
+        self._ever_received_status = False
+        self._logged_no_status_hint = False
+        self._next_status_probe_ts = 0.0
+        self._send_only_backoff_s = WIFI_SEND_ONLY_RETRY_INTERVAL
+        self._ble_cooldown_until = 0.0
         self._brightness_gen = 0
         self._color_gen = 0
         self.active_transport: str = "offline"
@@ -799,10 +834,16 @@ class GoveeH60A6Client:
                 return self.active_transport
             errors: list[str] = []
 
-            # If Wi-Fi is preferred and has not been marked down (or BLE isn't available),
-            # try Wi-Fi first.
+            # If Wi-Fi is preferred and healthy (or BLE is not ready/reachable), try Wi-Fi first.
+            ble_ready = bool(
+                self.ble_enabled
+                and ble_packets
+                and self.ble is not None
+                and self.ble.is_reachable
+                and time.monotonic() >= self._ble_cooldown_until
+            )
             if self.wifi_enabled and wifi_payload is not None:
-                if self._wifi_healthy or not self.ble_enabled:
+                if self._wifi_healthy or not ble_ready:
                     try:
                         sent = await self._send_wifi_payload(wifi_payload, is_stale=is_stale)
                         return "wifi" if sent else self.active_transport
@@ -818,9 +859,11 @@ class GoveeH60A6Client:
             if self.ble_enabled and ble_packets and self.ble is not None:
                 try:
                     await self.ble.async_send_packets(ble_packets)
+                    self._ble_cooldown_until = 0.0
                     self.active_transport = "ble"
                     return "ble"
                 except Exception as err:
+                    self._ble_cooldown_until = time.monotonic() + 30.0
                     errors.append(f"BLE: {err}")
                     _LOGGER.warning(
                         "Govee H60A6 BLE send to %s failed: %s", self.ble.address, err
@@ -863,16 +906,44 @@ class GoveeH60A6Client:
             self.active_transport = "wifi_send_only"
             return None
 
+        if (
+            not self._ever_received_status
+            and self._consecutive_wifi_failures >= 2
+            and time.monotonic() < self._next_status_probe_ts
+        ):
+            self.active_transport = "wifi_send_only"
+            return None
+
         try:
             status = await self.hub.async_query_status(
                 self.host, timeout=self.lan_timeout
             )
+            self._ever_received_status = True
+            self._logged_no_status_hint = False
+            self._next_status_probe_ts = 0.0
             self._wifi_healthy = True
             self._consecutive_wifi_failures = 0
             self.active_transport = "wifi"
             return status
         except Exception as err:
             self._consecutive_wifi_failures += 1
+            if not self._ever_received_status:
+                if self._consecutive_wifi_failures >= 2:
+                    self.active_transport = "wifi_send_only"
+                    self._next_status_probe_ts = (
+                        time.monotonic() + self._send_only_backoff_s
+                    )
+                    if not self._logged_no_status_hint:
+                        self._logged_no_status_hint = True
+                        _LOGGER.warning(
+                            "No UDP %d devStatus replies received from Govee H60A6 (%s); "
+                            "continuing in wifi_send_only mode without forcing Wi-Fi commands "
+                            "onto BLE (check Docker host networking / firewall for UDP %d).",
+                            self.hub.listen_port,
+                            self.host,
+                            self.hub.listen_port,
+                        )
+                return None
             if self._consecutive_wifi_failures >= 2:
                 self._wifi_healthy = False
             if self.ble_enabled:

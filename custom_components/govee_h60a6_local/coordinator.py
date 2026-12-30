@@ -8,6 +8,7 @@ from datetime import timedelta
 import logging
 import math
 import random
+import time
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -21,6 +22,7 @@ from .const import (
     CONF_SKU,
     CONF_WIFI_VERSION,
     DEFAULT_POLL_INTERVAL,
+    DEFAULT_SEGMENT_BATCH_DELAY_S,
     DOMAIN,
     EFFECT_SOLID,
     LOCAL_EFFECTS,
@@ -115,6 +117,17 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         self._effect_task: asyncio.Task[None] | None = None
         self._transition_task: asyncio.Task[None] | None = None
         self._segments_initialized: bool = False
+        self._turning_off: bool = False
+        self._last_main_turn_off_ts: float = 0.0
+        self._segment_batch_delay_s: float = DEFAULT_SEGMENT_BATCH_DELAY_S
+        self._segment_flush_lock = asyncio.Lock()
+        self._pending_segment_batch: tuple[
+            tuple[bool, tuple[int, int, int] | None, int | None, int | None],
+            set[int],
+            asyncio.Future[None],
+            asyncio.TimerHandle | None,
+        ] | None = None
+        self._segment_flush_tasks: set[asyncio.Task[None]] = set()
         self.scenes: dict[str, GoveeScene] = (
             scenes if scenes is not None else load_h60a6_scenes()
         )
@@ -232,6 +245,20 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
 
     async def async_shutdown_tasks(self) -> None:
         """Cancel background tasks and close BLE connections on unload."""
+        if self._pending_segment_batch is not None:
+            _key, _segs, fut, timer = self._pending_segment_batch
+            self._pending_segment_batch = None
+            if timer is not None:
+                timer.cancel()
+            if not fut.done():
+                fut.cancel()
+        if self._segment_flush_tasks:
+            tasks = list(self._segment_flush_tasks)
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._segment_flush_tasks.clear()
         await self._cancel_transition_task()
         await self._cancel_effect_task()
         await self.client.async_close()
@@ -449,6 +476,12 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
 
         self._notify_state()
 
+    def _is_main_turning_off(self) -> bool:
+        return self._turning_off or (
+            self._last_main_turn_off_ts > 0.0
+            and (time.monotonic() - self._last_main_turn_off_ts) < 2.0
+        )
+
     async def async_turn_off(self, *, transition: float | None = None) -> None:
         """Turn off the H60A6 (with optional smooth fade-out)."""
         await self._cancel_transition_task()
@@ -461,7 +494,13 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
             )
             return
 
-        await self.client.async_turn(False)
+        self._turning_off = True
+        self._last_main_turn_off_ts = time.monotonic()
+        try:
+            await self.client.async_turn(False)
+        finally:
+            self._turning_off = False
+        self._last_main_turn_off_ts = time.monotonic()
         self.state.is_on = False
         self._notify_state()
 
@@ -635,6 +674,15 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         await self._cancel_effect_task()
         ring_segments = self.state.segments[:RING_SEGMENT_COUNT]
         if not is_on or brightness_pct == 0:
+            if self._is_main_turning_off():
+                return
+            if not self.state.is_on:
+                self.state.ring.is_on = False
+                for seg in ring_segments:
+                    seg.is_on = False
+                self._segments_initialized = True
+                self._notify_state()
+                return
             await self.client.async_set_segment_brightness(0, ALL_RING_SEGMENTS_MASK)
             self.state.ring.is_on = False
             for seg in ring_segments:
@@ -754,6 +802,48 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
             brightness_pct=brightness_pct,
         )
 
+    def _schedule_flush_batch(
+        self,
+        batch: tuple[
+            tuple[bool, tuple[int, int, int] | None, int | None, int | None],
+            set[int],
+            asyncio.Future[None],
+            asyncio.TimerHandle | None,
+        ],
+    ) -> None:
+        if self._pending_segment_batch is batch:
+            self._pending_segment_batch = None
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(self._flush_segment_batch(batch))
+        self._segment_flush_tasks.add(task)
+        task.add_done_callback(self._segment_flush_tasks.discard)
+
+    async def _flush_segment_batch(
+        self,
+        batch: tuple[
+            tuple[bool, tuple[int, int, int] | None, int | None, int | None],
+            set[int],
+            asyncio.Future[None],
+            asyncio.TimerHandle | None,
+        ],
+    ) -> None:
+        (eff_on, rgb, kelvin, brightness_pct), seg_set, fut, _timer = batch
+        try:
+            async with self._segment_flush_lock:
+                await self._execute_set_segments(
+                    sorted(seg_set),
+                    is_on=eff_on,
+                    rgb=rgb,
+                    color_temp_kelvin=kelvin,
+                    brightness_pct=brightness_pct,
+                )
+        except BaseException as err:
+            if not fut.done():
+                fut.set_exception(err)
+        else:
+            if not fut.done():
+                fut.set_result(None)
+
     async def async_set_segments(
         self,
         segment_indices: list[int],
@@ -763,13 +853,87 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         color_temp_kelvin: int | None = None,
         brightness_pct: int | None = None,
     ) -> None:
-        """Control specific 1-based segments (1..12 = ring, 13 = main center) via ptReal/BLE."""
+        """Control specific 1-based segments (1..12 = ring, 13 = main center) via ptReal/BLE.
+
+        Coalesces simultaneous calls sharing the same target action within a short
+        window into a single combined-bitmask hardware command.
+        """
         valid = [idx for idx in segment_indices if 1 <= idx <= TOTAL_SEGMENT_COUNT]
         if not valid:
             raise ValueError(f"Segments must be between 1 and {TOTAL_SEGMENT_COUNT}")
 
+        effective_is_on = bool(is_on and brightness_pct != 0)
+        if not effective_is_on:
+            if self._is_main_turning_off():
+                return
+            if not self.state.is_on:
+                for idx in valid:
+                    self.state.segments[idx - 1].is_on = False
+                self.state.ring.is_on = any(
+                    seg.is_on for seg in self.state.segments[:RING_SEGMENT_COUNT]
+                )
+                self._segments_initialized = True
+                self._notify_state()
+                return
+
+        if self._segment_batch_delay_s <= 0:
+            await self._execute_set_segments(
+                valid,
+                is_on=effective_is_on,
+                rgb=rgb,
+                color_temp_kelvin=color_temp_kelvin,
+                brightness_pct=brightness_pct,
+            )
+            return
+
+        batch_key = (effective_is_on, rgb, color_temp_kelvin, brightness_pct)
+        pending = self._pending_segment_batch
+        if pending is not None and pending[0] == batch_key:
+            pending[1].update(valid)
+            await asyncio.shield(pending[2])
+            return
+
+        if pending is not None:
+            if pending[3] is not None:
+                pending[3].cancel()
+            self._schedule_flush_batch(pending)
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
+        batch_holder: list[Any] = []
+
+        def _on_timer() -> None:
+            if batch_holder:
+                self._schedule_flush_batch(batch_holder[0])
+
+        timer = loop.call_later(self._segment_batch_delay_s, _on_timer)
+        batch = (batch_key, set(valid), fut, timer)
+        batch_holder.append(batch)
+        self._pending_segment_batch = batch
+        await asyncio.shield(fut)
+
+    async def _execute_set_segments(
+        self,
+        valid: list[int],
+        *,
+        is_on: bool = True,
+        rgb: tuple[int, int, int] | None = None,
+        color_temp_kelvin: int | None = None,
+        brightness_pct: int | None = None,
+    ) -> None:
         mask = segments_to_bitmask(valid)
         if not is_on or brightness_pct == 0:
+            if self._is_main_turning_off():
+                return
+            if not self.state.is_on:
+                for idx in valid:
+                    self.state.segments[idx - 1].is_on = False
+                self.state.ring.is_on = any(
+                    seg.is_on for seg in self.state.segments[:RING_SEGMENT_COUNT]
+                )
+                self._segments_initialized = True
+                self._notify_state()
+                return
             await self.client.async_set_segment_brightness(0, mask)
             for idx in valid:
                 self.state.segments[idx - 1].is_on = False

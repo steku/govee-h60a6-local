@@ -57,12 +57,14 @@ TRANSPORT_MODES = [
 ]
 
 # Polling & pacing defaults (conservative for H60A6 firmware stability)
-DEFAULT_POLL_INTERVAL = 15  # seconds
+DEFAULT_POLL_INTERVAL = 30  # seconds
 MIN_POLL_INTERVAL = 5
 MAX_POLL_INTERVAL = 300
 DEFAULT_COMMAND_DELAY_MS = 80
 DEFAULT_LAN_TIMEOUT = 3.0
-DEFAULT_BLE_IDLE_TIMEOUT = 30.0
+DEFAULT_BLE_IDLE_TIMEOUT = 15.0
+WIFI_SEND_ONLY_RETRY_INTERVAL = 300.0  # seconds between devStatus probes once send-only
+DEFAULT_SEGMENT_BATCH_DELAY_S = 0.05  # seconds to coalesce simultaneous segment updates
 
 # Service names
 SERVICE_SET_SEGMENT_COLOR = "set_segment_color"
